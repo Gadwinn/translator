@@ -167,4 +167,36 @@ $this->resolver->resolve('Hello %name%', ['name' => new \stdClass()]);
         // "%%s" is a literal "%" followed by "s", as with sprintf().
         self::assertSame('100%s and Alice', $this->resolver->resolve('100%%s and %s', ['Alice']));
     }
+
+    public function testSprintfTokensNextToAPercentSign(): void
+    {
+        self::assertSame('50%', $this->resolver->resolve('%d%%', [50]));
+        self::assertSame('ab', $this->resolver->resolve('%s%s', ['a', 'b']));
+        self::assertSame('800x600', $this->resolver->resolve('%dx%d', [800, 600]));
+        self::assertSame('CPU: 9%', $this->resolver->resolve('%s: %d%%', ['CPU', 9]));
+        self::assertSame('100%x', $this->resolver->resolve('100%%%s', ['x']));
+        self::assertSame('EUR1.50', $this->resolver->resolve('%s%.2f', ['EUR', 1.5]));
+        self::assertSame('a+3', $this->resolver->resolve('%s%+d', ['a', 3]));
+        self::assertSame('ab  .', $this->resolver->resolve('%s%-3s.', ['a', 'b']));
+    }
+
+    public function testNamedAndPositionalParametersTogether(): void
+    {
+        self::assertSame('3 pommes pour Bob', $this->resolver->resolve('%count% pommes pour %s', ['Bob', 'count' => 3]));
+        self::assertSame('%subject% pour Bob', $this->resolver->resolve('%subject% pour %s', ['Bob']));
+    }
+
+    public function testPercentSignInABraceMessage(): void
+    {
+        self::assertSame('5%discount', $this->resolver->resolve('{rate}%discount', ['rate' => 5]));
+    }
+
+    public function testHugeWidthOrPrecisionIsLeftUntouched(): void
+    {
+        foreach (['%2000000000s', '%99999999999s', '%1000d', '%.54f', '%1$1000s'] as $message) {
+            self::assertSame($message, $this->resolver->resolve($message, ['1']));
+        }
+        self::assertSame('  1', $this->resolver->resolve('%3s', ['1']));
+        self::assertSame('1.50', $this->resolver->resolve('%.2f', ['1.5']));
+    }
 }

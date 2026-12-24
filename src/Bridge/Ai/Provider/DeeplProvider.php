@@ -91,6 +91,11 @@ final class DeeplProvider implements AiProviderInterface
         'ZH-MO' => 'ZH-HANT',
     ];
 
+    /**
+     * @var list<non-empty-string> Values of `formality` accepted by DeepL.
+     */
+    private const array FORMALITIES = ['default', 'more', 'less', 'prefer_more', 'prefer_less'];
+
     private const int HTTP_UNAUTHORIZED = 401;
     private const int HTTP_FORBIDDEN = 403;
     private const int HTTP_TOO_MANY_REQUESTS = 429;
@@ -132,7 +137,7 @@ final class DeeplProvider implements AiProviderInterface
     {
         $response = $this->http->send($this->buildHttpRequest($request));
 
-        return $this->parseResponse($response);
+        return $this->parseResponse($response, $request);
     }
 
     /**
@@ -156,7 +161,7 @@ final class DeeplProvider implements AiProviderInterface
         /** @var array<array-key, TranslationResult> $results */
         $results = [];
         foreach ($responses as $key => $response) {
-            $results[$key] = $this->parseResponse($response);
+            $results[$key] = $this->parseResponse($response, $requests[$key]);
         }
 
         return $results;
@@ -183,7 +188,12 @@ final class DeeplProvider implements AiProviderInterface
             // Read by DeepL to disambiguate, neither translated nor billed
             $payload['context'] = $request->context;
         }
-
+        if (in_array($request->formality(), self::FORMALITIES, true)) {
+            $payload['formality'] = $request->formality();
+        }
+        if ($request->preservesHtml()) {
+            $payload['tag_handling'] = 'html';
+        }
         return new HttpRequest(
             method: HttpMethod::POST,
             url: $this->effectiveEndpoint,
@@ -216,7 +226,7 @@ final class DeeplProvider implements AiProviderInterface
         return in_array($tag, self::TARGET_VARIANTS, true) ? $tag : explode('-', $tag)[0];
     }
 
-    private function parseResponse(HttpResponse $response): TranslationResult
+    private function parseResponse(HttpResponse $response, TranslationRequest $request): TranslationResult
     {
         $this->assertSuccessful($response);
 
@@ -239,7 +249,9 @@ final class DeeplProvider implements AiProviderInterface
         if (!is_array($first) || !isset($first['text']) || !is_string($first['text'])) {
             throw new AiProviderException('DeepL response has no "text" field on the first translation.');
         }
-
+        if (trim($first['text']) === '' && trim($request->sourceText) !== '') {
+            throw new AiProviderException('DeepL returned an empty translation.');
+        }
         $metadata = [];
         if (isset($first['detected_source_language']) && is_string($first['detected_source_language'])) {
             $metadata['detected_source_language'] = $first['detected_source_language'];
@@ -300,6 +312,6 @@ final class DeeplProvider implements AiProviderInterface
             return $body;
         }
 
-        return substr($body, 0, self::ERROR_SNIPPET_MAX_LENGTH) . '...';
+        return mb_strcut($body, 0, self::ERROR_SNIPPET_MAX_LENGTH, 'UTF-8') . '...';
     }
 }

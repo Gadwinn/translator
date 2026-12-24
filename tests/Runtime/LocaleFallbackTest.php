@@ -84,4 +84,20 @@ final class LocaleFallbackTest extends TestCase
         $fallback->setAutoParent(true);
         self::assertTrue($fallback->isAutoParentEnabled());
     }
+
+    public function testChainSetBeforeThePrimaryKeepsEveryLocale(): void
+    {
+        // Startup, then one locale per request
+        $fallback = new LocaleFallback();
+        $fallback->setChain(['en', 'de']);
+        self::assertSame(['en', 'de'], $fallback->chain());
+
+        $fallback->setPrimary('fr');
+        self::assertSame(['fr', 'en', 'de'], $fallback->chain());
+        self::assertSame(['en', 'de'], $fallback->explicitChain());
+
+        $fallback->setPrimary('de-AT');
+        $fallback->setAutoParent(true);
+        self::assertSame(['de-AT', 'de', 'en'], $fallback->chain());
+    }
 }

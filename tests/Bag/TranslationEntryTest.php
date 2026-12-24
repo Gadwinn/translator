@@ -228,4 +228,19 @@ final class TranslationEntryTest extends TestCase
             $entry->pluralForms()['__invalid_category__'],
         );
     }
+
+    public function testDifferentEntriesNeverShareAKey(): void
+    {
+        $keys = [
+            TranslationEntry::buildKey('d', 'a', 'b::c'),
+            TranslationEntry::buildKey('d', 'a::b', 'c'),
+            TranslationEntry::buildKey('d::a', 'b', 'c'),
+            TranslationEntry::buildKey('d', 'a\\', ':b::c'),
+            TranslationEntry::buildKey('d', 'a:', 'b::c'),
+            TranslationEntry::buildKey('d', null, 'x'),
+            TranslationEntry::buildKey('d', TranslationEntry::NO_CONTEXT_SENTINEL, 'x'),
+        ];
+
+        self::assertSame($keys, array_values(array_unique($keys)));
+    }
 }

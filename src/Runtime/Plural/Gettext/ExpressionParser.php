@@ -39,6 +39,12 @@ use G\Translator\Exception\Runtime\PluralResolutionException;
  * other than `n`, string literals, semicolons mid-expression, …)
  * triggers `PluralResolutionException`.
  *
+ * ### Limits
+ *
+ * An expression longer than `MAX_LENGTH` is refused: the parser and
+ * the evaluation are recursive, and a hostile file must not be able
+ * to exhaust the memory or the stack of the process.
+ *
  * ### Trailing characters
  *
  * Real-world `Plural-Forms` headers occasionally trail a `;` or
@@ -53,6 +59,11 @@ final class ExpressionParser
      */
     private const int TWO_CHAR_OPERATOR_LENGTH = 2;
 
+    /**
+     * @var int Maximum length of an expression, in bytes (the longest
+     *      real ones, such as Breton, take about 300).
+     */
+    public const int MAX_LENGTH = 1024;
     private string $input;
     private int $position;
     private int $length;
@@ -71,11 +82,19 @@ final class ExpressionParser
      *        expression, as found after `plural=` in the PO header.
      *
      * @throws PluralResolutionException When the expression is
-     *         malformed, contains forbidden tokens, or has
-     *         unbalanced parentheses.
+     *         malformed, too long, contains forbidden tokens, or
+     *         has unbalanced parentheses.
      */
     public static function parse(string $expression): ExpressionNode
     {
+        if (strlen($expression) > self::MAX_LENGTH) {
+            throw new PluralResolutionException(sprintf(
+                'Gettext expression too long (%d bytes, %d allowed).',
+                strlen($expression),
+                self::MAX_LENGTH,
+            ));
+        }
+
         $parser = new self(trim($expression));
         $node = $parser->parseExpression();
         $parser->skipWhitespace();

@@ -384,10 +384,9 @@ final class YamlParser implements ParserInterface
             return substr($value, 0, $end);
         }
 
-        if (preg_match('/^(.*?)\s+#/', $value, $match) === 1) {
-            return rtrim($match[1]);
+        if (preg_match('/\s#/', $value, $match, PREG_OFFSET_CAPTURE) === 1) {
+            return rtrim(substr($value, 0, $match[0][1]));
         }
-
         return $value;
     }
 

@@ -8,6 +8,7 @@ use G\Translator\Bag\TranslationBag;
 use G\Translator\Bag\TranslationEntry;
 use G\Translator\Enum\Format;
 use G\Translator\Enum\PluralCategory;
+use G\Translator\Exception\Io\SerializerException;
 use G\Translator\Io\Serializer\PoSerializer;
 use G\Translator\Io\Parser\PoParser;
 use G\Translator\Io\Source\StringSource;
@@ -292,5 +293,96 @@ final class PoSerializerTest extends TestCase
 
         $reparsed = (new PoParser())->parse(new StringSource($out), 'fr');
         self::assertSame('Bonjour', $reparsed->get('hello')->content());
+    }
+
+    public function testMissingHeaderIsGenerated(): void
+    {
+        $bag = new TranslationBag('fr-FR');
+        $bag->add(new TranslationEntry(id: 'summer', content: 'été'));
+
+        $output = (new PoSerializer())->serialize($bag);
+
+        self::assertStringStartsWith("msgid \"\"\nmsgstr \"\"\n\"Language: fr_FR\\n\"\n", $output);
+        self::assertStringContainsString('charset=UTF-8', $output);
+        self::assertStringNotContainsString('Plural-Forms', $output);
+    }
+
+    public function testPluralCategoriesOfTheLanguage(): void
+    {
+        $bag = new TranslationBag('pl');
+        $forms = ['one' => 'plik', 'few' => 'pliki', 'many' => 'plików', 'other' => 'pliku'];
+        $bag->add(new TranslationEntry(id: 'file', pluralForms: $forms));
+        $bag->add(new TranslationEntry(id: 'day', pluralForms: ['one' => 'dzień', 'other' => 'dni']));
+
+        $output = (new PoSerializer())->serialize($bag);
+
+        self::assertStringContainsString('"Plural-Forms: nplurals=3; plural=(n==1 ? 0 : ', $output);
+        self::assertStringContainsString("msgstr[0] \"plik\"\nmsgstr[1] \"pliki\"\nmsgstr[2] \"plików\"\n", $output);
+        self::assertStringContainsString("msgstr[0] \"dzień\"\nmsgstr[1] \"dni\"\nmsgstr[2] \"dni\"\n", $output);
+    }
+
+    public function testEntryWithCldrFormsNextToEntriesOfAPoFile(): void
+    {
+        $header = 'nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);';
+        $fromPo = new TranslationEntry(
+            id: 'day',
+            pluralForms: ['one' => 'dzień', 'few' => 'dni', 'other' => 'dni'],
+            metadata: ['po-header' => ['Plural-Forms' => $header]],
+        );
+        $added = new TranslationEntry(
+            id: 'file',
+            pluralForms: ['one' => 'plik', 'few' => 'pliki', 'many' => 'plików', 'other' => 'pliku'],
+        );
+        $bag = new TranslationBag('pl');
+        $bag->add($fromPo);
+        $bag->add($added);
+        self::assertStringContainsString('msgstr[2] "plików"', (new PoSerializer())->serialize($bag));
+
+        // Another expression: the index of "many" is unknown, nothing is lost silently
+        $bag->set(new TranslationEntry(
+            id: 'day',
+            pluralForms: $fromPo->pluralForms(),
+            metadata: ['po-header' => ['Plural-Forms' => 'nplurals=3; plural=n%3;']],
+        ));
+        $this->expectException(SerializerException::class);
+        (new PoSerializer())->serialize($bag);
+    }
+
+    public function testFormWithoutIndexIsRejectedForAnUnknownLanguage(): void
+    {
+        $bag = new TranslationBag('oc');
+        $bag->add(new TranslationEntry(id: 'file', pluralForms: ['one' => 'a', 'few' => 'b', 'other' => 'c']));
+
+        $this->expectException(SerializerException::class);
+        (new PoSerializer())->serialize($bag);
+    }
+
+    public function testUnusedCategoriesAreNotALoss(): void
+    {
+        // An AI provider may answer with more categories than the language has
+        $bag = new TranslationBag('de');
+        $bag->add(new TranslationEntry(id: 'file', pluralForms: ['one' => 'a', 'few' => 'b', 'other' => 'c']));
+
+        $output = (new PoSerializer())->serialize($bag);
+        self::assertStringContainsString("msgstr[0] \"a\"\nmsgstr[1] \"c\"", $output);
+    }
+
+    public function testUntranslatedPluralEntrySurvivesARoundtrip(): void
+    {
+        $po = "msgid \"\"\nmsgstr \"\"\n\"Plural-Forms: nplurals=3; plural=0;\\n\"\n\n"
+            . "msgid \"file\"\nmsgid_plural \"files\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\nmsgstr[2] \"\"\n";
+
+        self::assertSame($po, (new PoSerializer())->serialize((new PoParser())->parse(new StringSource($po), 'pl')));
+    }
+
+    public function testSameMsgidInTwoDomainsIsRejected(): void
+    {
+        $bag = new TranslationBag('fr');
+        $bag->add(new TranslationEntry(id: 'a', content: 'A', domain: 'x'));
+        $bag->add(new TranslationEntry(id: 'a', content: 'B', domain: 'y'));
+        self::assertStringContainsString('msgstr "A"', (new PoSerializer())->serialize($bag, 'x'));
+
+        $this->expectException(SerializerException::class);
+        (new PoSerializer())->serialize($bag);
     }
 }

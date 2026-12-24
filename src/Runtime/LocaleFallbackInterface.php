@@ -61,9 +61,9 @@ interface LocaleFallbackInterface
      * Sets the explicit fallback chain, replacing any previous
      * value.
      *
-     * The primary locale (set via `setPrimary()`) MUST NOT be
-     * included in the chain; implementations MAY silently dedupe
-     * if it is.
+     * The primary locale MAY be included: it is ignored as long as
+     * it is the primary one, and used again once `setPrimary()`
+     * selects another locale.
      *
      * @param list<non-empty-string> $locales Ordered list of
      *        fallback locales.

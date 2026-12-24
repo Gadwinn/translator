@@ -21,7 +21,10 @@ use G\Translator\Exception\Bridge\HttpTransportException;
  *   - **HTTPS-only**: requests with a non-`https://` URL raise
  *     `HttpTransportException`. Constructor flag `$allowHttp` opts
  *     out (useful for local mock servers; production code SHOULD
- *     keep the default).
+ *     keep the default). Any other scheme (`file://`, `ftp://`...)
+ *     is always refused, by curl itself too.
+ *   - **No header injection**: a header holding a line break or a
+ *     NUL byte raises `HttpTransportException`.
  *   - **No redirect following** (`CURLOPT_FOLLOWLOCATION` is off):
  *     AI providers don't issue meaningful redirects on these
  *     endpoints, and following them silently is a security risk.
@@ -37,7 +40,11 @@ use G\Translator\Exception\Bridge\HttpTransportException;
  *   - HTTP-level errors (4xx, 5xx) are NEVER thrown — they surface
  *     through `HttpResponse::statusCode`.
  *
- * ## Batch failure policy
+ * ## Batches
+ *
+ * At most `$maxConcurrency` requests of a batch are in progress at the
+ * same time; the next one starts, and its timeout with it, when
+ * another is finished.
  *
  * `sendMany()` first awaits ALL handles, collects per-request
  * outcomes, then raises a single `HttpTransportException` summarising
@@ -70,14 +77,30 @@ final class CurlHttpClient implements HttpClientInterface
      */
     private const int MICROSECONDS_PER_SECOND = 1_000_000;
 
+    /**
+     * @var int Default number of simultaneous requests of a batch.
+     */
+    private const int DEFAULT_MAX_CONCURRENCY = 10;
+
+    /**
+     * @var non-empty-string Characters which would end a header line.
+     */
+    private const string HEADER_BREAKS = "\r\n\0";
+
+    /**
+     * @param bool $allowHttp Accept `http://` URLs as well.
+     * @param int $maxConcurrency Simultaneous requests in `sendMany()`
+     *        (at least 1).
+     */
     public function __construct(
         private readonly bool $allowHttp = false,
+        private readonly int $maxConcurrency = self::DEFAULT_MAX_CONCURRENCY,
     ) {
     }
 
     public function send(HttpRequest $request): HttpResponse
     {
-        $this->validateUrl($request->url);
+        $this->validateRequest($request);
 
         // Since PHP 8.0, curl handles are objects auto-released on
         // scope exit; `curl_close` is deprecated as a no-op in 8.5.
@@ -107,72 +130,111 @@ final class CurlHttpClient implements HttpClientInterface
         }
 
         foreach ($requests as $request) {
-            $this->validateUrl($request->url);
+            $this->validateRequest($request);
         }
-
         $multi = curl_multi_init();
-
-        /** @var array<array-key, CurlHandle> $handles */
-        $handles = [];
-        foreach ($requests as $key => $request) {
-            $handle = $this->buildHandle($request);
-            $handles[$key] = $handle;
-            curl_multi_add_handle($multi, $handle);
-        }
-
-        $stillRunning = 0;
-        do {
-            $status = curl_multi_exec($multi, $stillRunning);
-            if ($stillRunning > 0) {
-                curl_multi_select($multi, self::MULTI_SELECT_TIMEOUT_MICROSECONDS / self::MICROSECONDS_PER_SECOND);
-            }
-        } while ($stillRunning > 0 && $status === CURLM_OK);
-
+        $pending = $requests;
+        /** @var array<int, array{key: array-key, handle: CurlHandle}> $active Transfers in progress, by handle id. */
+        $active = [];
         /** @var array<array-key, HttpResponse> $responses */
         $responses = [];
         /** @var array<array-key, array{url: string, errno: int, msg: string}> $errors */
         $errors = [];
 
-        foreach ($handles as $key => $handle) {
-            $rawResponse = curl_multi_getcontent($handle);
-            $errorNumber = curl_errno($handle);
-            $errorMessage = curl_error($handle);
-            $headerSize = (int) curl_getinfo($handle, CURLINFO_HEADER_SIZE);
-            $statusCode = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
-            $url = (string) curl_getinfo($handle, CURLINFO_EFFECTIVE_URL);
-
-            curl_multi_remove_handle($multi, $handle);
-
-            if (!is_string($rawResponse) || $errorNumber !== 0) {
-                $errors[$key] = ['url' => $url, 'errno' => $errorNumber, 'msg' => $errorMessage];
-                continue;
+        do {
+            while ($pending !== [] && count($active) < max(1, $this->maxConcurrency)) {
+                $key = array_key_first($pending);
+                $handle = $this->buildHandle($pending[$key]);
+                unset($pending[$key]);
+                $active[spl_object_id($handle)] = ['key' => $key, 'handle' => $handle];
+                curl_multi_add_handle($multi, $handle);
             }
 
-            $responses[$key] = $this->parseResponse($rawResponse, $headerSize, $statusCode);
-        }
+            $status = curl_multi_exec($multi, $stillRunning);
 
-        curl_multi_close($multi);
+            // The error code of a transfer is only given here: curl_errno()
+            // stays at 0 on a handle driven by curl_multi.
+            while (($done = curl_multi_info_read($multi)) !== false) {
+                ['handle' => $handle, 'result' => $result] = $done;
+                if (!$handle instanceof CurlHandle || !is_int($result)) {
+                    continue;
+                }
+                $key = $active[spl_object_id($handle)]['key'];
+                $rawResponse = curl_multi_getcontent($handle);
+
+                if ($result === CURLE_OK && is_string($rawResponse)) {
+                    $responses[$key] = $this->parseResponse(
+                        $rawResponse,
+                        (int) curl_getinfo($handle, CURLINFO_HEADER_SIZE),
+                        (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE),
+                    );
+                } else {
+                    $errors[$key] = $this->describeError($requests[$key]->url, $handle, $result);
+                }
+
+                curl_multi_remove_handle($multi, $handle);
+                unset($active[spl_object_id($handle)]);
+            }
+
+            if ($status !== CURLM_OK) {
+                throw new HttpTransportException(sprintf(
+                    'CurlHttpClient::sendMany() failed: %s.',
+                    curl_multi_strerror($status) ?? 'unknown curl error',
+                ));
+            }
+
+            if ($stillRunning > 0) {
+                curl_multi_select($multi, self::MULTI_SELECT_TIMEOUT_MICROSECONDS / self::MICROSECONDS_PER_SECOND);
+            }
+        } while ($active !== [] || $pending !== []);
 
         if ($errors !== []) {
             $this->throwBatchError($errors);
         }
 
-        return $responses;
+        // Same order as the requests, whichever finished first
+        $ordered = [];
+        foreach (array_keys($requests) as $key) {
+            $ordered[$key] = $responses[$key];
+        }
+
+        return $ordered;
     }
 
     /**
-     * @param non-empty-string $url
+     * @return array{url: string, errno: int, msg: string}
      */
-    private function validateUrl(string $url): void
+    private function describeError(string $url, CurlHandle $handle, int $errorNumber): array
     {
-        if ($this->allowHttp) {
-            return;
-        }
-        if (!str_starts_with($url, 'https://')) {
+        $message = curl_error($handle);
+
+        return [
+            'url' => $url,
+            'errno' => $errorNumber,
+            'msg' => $message !== '' ? $message : (string) curl_strerror($errorNumber),
+        ];
+    }
+
+    private function validateRequest(HttpRequest $request): void
+    {
+        $isHttp = str_starts_with($request->url, 'http://');
+        if (!str_starts_with($request->url, 'https://') && !($isHttp && $this->allowHttp)) {
             throw new HttpTransportException(sprintf(
-                'CurlHttpClient: non-HTTPS URL rejected ("%s"). Pass allowHttp=true to opt in.',
-                $url,
+                $isHttp
+                    ? 'CurlHttpClient: non-HTTPS URL rejected ("%s"). Pass allowHttp=true to opt in.'
+                    : 'CurlHttpClient: only HTTP(S) URLs are supported ("%s").',
+                $request->url,
             ));
+        }
+
+        foreach ($request->headers as $name => $value) {
+            if (strpbrk($name . $value, self::HEADER_BREAKS) !== false) {
+                // The value is not repeated: it may be a secret (an API key read with its line break)
+                throw new HttpTransportException(sprintf(
+                    'CurlHttpClient: the header "%s" contains a line break or a NUL byte.',
+                    addcslashes($name, "\0..\37"),
+                ));
+            }
         }
     }
 
@@ -189,6 +251,7 @@ final class CurlHttpClient implements HttpClientInterface
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HEADER         => true,
             CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_PROTOCOLS      => $this->allowHttp ? CURLPROTO_HTTP | CURLPROTO_HTTPS : CURLPROTO_HTTPS,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_TIMEOUT        => $request->timeoutSeconds,

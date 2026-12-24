@@ -24,7 +24,7 @@ final readonly class UnaryOperation extends ExpressionNode
         $value = $this->operand->evaluate($n);
 
         return match ($this->operator) {
-            UnaryOperator::Negate => -$value,
+            UnaryOperator::Negate => $this->integer(-$value),
             UnaryOperator::Not    => $value === 0 ? 1 : 0,
         };
     }

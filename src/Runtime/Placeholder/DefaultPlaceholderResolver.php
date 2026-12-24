@@ -11,39 +11,43 @@ use Stringable;
  * Canonical implementation of `PlaceholderResolverInterface`.
  *
  * Supports the four placeholder families documented on the
- * interface. The resolver detects which family is active in the
- * incoming message and applies a SINGLE substitution pass — the
- * contract forbids mixing families in one translated string, so
- * the family detection is deterministic and the others are left
- * untouched.
+ * interface. The tokens replaced are chosen by the PARAMETERS given,
+ * in a single pass over the message:
  *
- * ## Family detection priority
+ *   - string keys replace the named tokens (`%name%`, `{name}`);
+ *   - integer keys replace the sprintf tokens (`%s`, `%1$s`...).
  *
- * When a string accidentally mixes families (undefined behavior
- * per the interface, but observed in practice with partial
- * translations), this implementation applies the following
- * deterministic priority:
+ * This is what tells `%d%%` (a number followed by a percent sign)
+ * from a `%d%` placeholder named "d", or `%dx%d` from `%dx%`.
  *
- *   1. **sprintf positional** — any token matching
- *      `%[index$]?[flags][width][.precision]<sdfxXobeucg>`. Wins
- *      over both named families when present.
- *   2. **percent-named** — `%name%` where `name` is an identifier.
- *   3. **brace-named** — `{name}` where `name` is an identifier.
- *   4. **none** — the message contains no placeholder; returned
- *      verbatim (modulo escape collapsing in the brace family).
+ * ## Percent or brace
  *
- * The sprintf-first ordering is justified by sprintf tokens being
- * far less likely to appear as literal text than `%word%` or
- * `{word}` patterns (which sometimes appear in domain content),
- * so giving them priority surfaces caller bugs more loudly.
+ * The contract forbids mixing families in one string. When it happens
+ * anyway, only one kind of token is replaced: the percent ones when
+ * the parameters fill at least one of them, else the brace ones. A
+ * `{name}` in a `%name%` message (and the reverse) is left untouched.
+ *
+ * ## Tokens left as they are
+ *
+ * A token without a matching parameter, and a sprintf token with a
+ * width over 999 or a precision over 53 (the PHP maximum): the message
+ * comes from a translation file, which must not be able to make
+ * `sprintf()` allocate gigabytes.
  *
  * ## Escape semantics
  *
- * - Escapes are resolved in the same single pass as the tokens:
- *   percent-based families turn `%%` into `%`, the brace-named
- *   family turns `{{` into `{` and `}}` into `}`. A substituted value
- *   is never scanned again, so a value containing `%`, `%%` or `{{`
- *   is inserted exactly as given and cannot produce a new token.
+ * Escapes are resolved in the same pass as the tokens: `%%` gives `%`
+ * in a message holding percent tokens, `{{` gives `{` and `}}` gives
+ * `}` in a message holding brace tokens. A message without any token is
+ * returned verbatim. A substituted value is never scanned again, so a
+ * value containing `%`, `%%` or `{{` is inserted exactly as given and
+ * cannot produce a new token.
+ *
+ * ## HTML
+ *
+ * Values are inserted as given, without any escaping: escape the
+ * translated string (or the values, when the translation itself holds
+ * HTML) before printing it in a page.
  *
  * ## Strict value policy
  *
@@ -57,183 +61,150 @@ use Stringable;
 final class DefaultPlaceholderResolver implements PlaceholderResolverInterface
 {
     /**
-     * @var non-empty-string Regex matching an sprintf-style token.
-     *      Conversion characters cover the integer, float, string
-     *      and ad-hoc bases used in practice. The trailing negative
-     *      lookahead `(?!\w*%)` prevents the regex from biting into
-     *      the leading bytes of a `%name%` placeholder whose first
-     *      identifier letter happens to be a conversion char (e.g.,
-     *      the `%c` inside `%count%`, or the `%s` inside `%subject%`).
+     * @var non-empty-string An sprintf token without its leading `%`:
+     *      index, flags with width and precision, conversion. The
+     *      lookahead leaves alone a `%name%` missing from the parameters
+     *      (`%subject%`), unless its last `%` opens another token
+     *      (`%d%%`, `%s%s`, `%dx%d`, `%s%.2f`).
      */
-    private const string SPRINTF_TOKEN_REGEX = '/%%|%(?:(\d+)\$)?([+\-]?\d*(?:\.\d+)?)?([sdfxXobeucg])(?!\w*%)/';
+    private const string SPRINTF_TOKEN = '(?:(\d+)\$)?([+\-]?\d{0,3}(?:\.(?:5[0-3]|[0-4]?\d))?)([sdfxXobeucg])'
+        . '(?!\w*%(?![%+\-.\dsdfxXobeucg]))';
+    /**
+     * @var non-empty-string Name of a named placeholder.
+     */
+    private const string NAME = '[A-Za-z_][A-Za-z0-9_]*';
 
     /**
-     * @var non-empty-string Regex matching `%name%` placeholders OR
-     *      the `%%` escape, used by the percent-named family.
+     * @var non-empty-string Whether a message holds a percent token (escapes are skipped).
      */
-    private const string PERCENT_NAMED_REGEX = '/%%|%([A-Za-z_][A-Za-z0-9_]*)%/';
+    private const string PERCENT_DETECTION_REGEX = '/%%(*SKIP)(*FAIL)|%(?:' . self::NAME . '%|'
+        . self::SPRINTF_TOKEN . ')/';
+
+    /**
+     * @var non-empty-string Whether a message holds a brace token.
+     */
+    private const string BRACE_DETECTION_REGEX = '/(?<![\{\}])\{' . self::NAME . '\}/';
 
     /**
      * @var non-empty-string Regex matching `{name}` placeholders OR
-     *      the `{{` / `}}` escapes, used by the brace-named family.
+     *      the `{{` / `}}` escapes.
      */
-    private const string BRACE_NAMED_REGEX = '/\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}/';
-
-    /**
-     * @var non-empty-string Regex used purely for family detection of
-     *      the sprintf family. Distinguishes `%s`, `%d`, etc. from
-     *      the `%%` escape and from `%name%` placeholders. The same
-     *      `(?!\w*%)` lookahead protects against percent-named patterns
-     *      whose first identifier letter is a conversion char.
-     */
-    private const string SPRINTF_DETECTION_REGEX = '/(?<!%)%(?:\d+\$)?[+\-]?\d*(?:\.\d+)?[sdfxXobeucg](?!\w*%)/';
-
-    /**
-     * @var non-empty-string Regex used purely for family detection of
-     *      the percent-named family.
-     */
-    private const string PERCENT_NAMED_DETECTION_REGEX = '/(?<!%)%[A-Za-z_][A-Za-z0-9_]*%/';
-
-    /**
-     * @var non-empty-string Regex used purely for family detection of
-     *      the brace-named family.
-     */
-    private const string BRACE_NAMED_DETECTION_REGEX = '/(?<![\{\}])\{[A-Za-z_][A-Za-z0-9_]*\}/';
+    private const string BRACE_REGEX = '/\{\{|\}\}|\{(' . self::NAME . ')\}/';
 
     /**
      * @param array<int|string, scalar|Stringable> $params
      */
     public function resolve(string $message, array $params): string
     {
-        if ($message === '') {
+        $hasPercent = str_contains($message, '%');
+        if (!$hasPercent && !str_contains($message, '{')) {
             return $message;
         }
 
-        return match ($this->detectFamily($message)) {
-            PlaceholderFamily::Sprintf     => $this->applySprintf($message, $params),
-            PlaceholderFamily::PercentName => $this->applyPercentNamed($message, $params),
-            PlaceholderFamily::BraceName   => $this->applyBraceNamed($message, $params),
-            PlaceholderFamily::None        => $message,
-        };
-    }
-
-    private function detectFamily(string $message): PlaceholderFamily
-    {
-        if (preg_match(self::SPRINTF_DETECTION_REGEX, $message) === 1) {
-            return PlaceholderFamily::Sprintf;
+        if ($hasPercent) {
+            $filled = 0;
+            $resolved = $this->applyPercent($message, $params, $filled);
+            if ($filled > 0) {
+                return $resolved;
+            }
         }
 
-        if (preg_match(self::PERCENT_NAMED_DETECTION_REGEX, $message) === 1) {
-            return PlaceholderFamily::PercentName;
+        if (preg_match(self::BRACE_DETECTION_REGEX, $message) === 1) {
+            return $this->applyBrace($message, $params);
         }
 
-        if (preg_match(self::BRACE_NAMED_DETECTION_REGEX, $message) === 1) {
-            return PlaceholderFamily::BraceName;
-        }
-
-        return PlaceholderFamily::None;
+        return $hasPercent && preg_match(self::PERCENT_DETECTION_REGEX, $message) === 1
+            ? $this->applyPercent($message, $params)
+            : $message;
     }
 
     /**
      * @param array<int|string, scalar|Stringable> $params
+     * @param int $filled Number of tokens replaced by a value.
      */
-    private function applySprintf(string $message, array $params): string
+    private function applyPercent(string $message, array $params, int &$filled = 0): string
     {
         $autoIndex = 0;
-        $substituted = preg_replace_callback(
-            self::SPRINTF_TOKEN_REGEX,
-            function (array $match) use ($params, &$autoIndex): string {
+
+        return preg_replace_callback(
+            $this->percentRegex($params),
+            function (array $match) use ($params, &$autoIndex, &$filled): string {
+                $token = $match[0];
                 // Escapes are resolved here, never after the substitution:
                 // a "%%" inside a substituted value must stay as it is.
-                if ($match[0] === '%%') {
+                if ($token === '%%') {
                     return '%';
                 }
 
-                $explicitIndex = $match[1] ?? '';
-                $flags = $match[2] ?? '';
-                $conversion = $match[3] ?? '';
+                $name = $match[1] ?? '';
+                if ($name !== '') {
+                    $filled++;
 
-                if ($explicitIndex !== '') {
-                    $index = (int) $explicitIndex - 1;
-                } else {
-                    $index = $autoIndex;
-                    $autoIndex++;
+                    return $this->coerceToString($params[$name], $token);
                 }
 
-                if (!array_key_exists($index, $params)) {
-                    return $match[0];
+                $index = $match[2] ?? '';
+                $key = $index !== '' ? (int) $index - 1 : $autoIndex++;
+                if (!array_key_exists($key, $params)) {
+                    return $token;
                 }
+                $filled++;
 
-                $value = $this->coerceToString($params[$index], $match[0]);
-
-                return sprintf('%' . $flags . $conversion, $value);
+                return sprintf(
+                    '%' . ($match[3] ?? '') . ($match[4] ?? ''),
+                    $this->coerceToString($params[$key], $token),
+                );
             },
             $message,
-        );
+        ) ?? $message;
+    }
 
-        if ($substituted === null) {
-            return $message;
+    /**
+     * Matches `%%`, then the names given in the parameters, then the
+     * sprintf tokens when a parameter has an integer key.
+     *
+     * @param array<int|string, scalar|Stringable> $params
+     *
+     * @return non-empty-string
+     */
+    private function percentRegex(array $params): string
+    {
+        $names = [];
+        $positional = false;
+        foreach ($params as $key => $_) {
+            if (is_int($key)) {
+                $positional = true;
+            } elseif (preg_match('/^' . self::NAME . '$/D', $key) === 1) {
+                $names[] = $key;
+            }
         }
 
-        return $substituted;
+        // "(*FAIL)" keeps the group numbers when an alternative is not wanted
+        return '/%%|%(?:(' . ($names !== [] ? implode('|', $names) : '(*FAIL)') . ')%|'
+            . ($positional ? '' : '(*FAIL)') . self::SPRINTF_TOKEN . ')/';
     }
 
     /**
      * @param array<int|string, scalar|Stringable> $params
      */
-    private function applyPercentNamed(string $message, array $params): string
+    private function applyBrace(string $message, array $params): string
     {
-        $substituted = preg_replace_callback(
-            self::PERCENT_NAMED_REGEX,
+        return preg_replace_callback(
+            self::BRACE_REGEX,
             function (array $match) use ($params): string {
-                if ($match[0] === '%%') {
-                    return '%';
+                $token = $match[0];
+                if ($token === '{{' || $token === '}}') {
+                    return $token[0];
                 }
 
                 $name = $match[1] ?? '';
-                if ($name === '' || !array_key_exists($name, $params)) {
-                    return $match[0];
-                }
 
-                return $this->coerceToString($params[$name], $match[0]);
+                return array_key_exists($name, $params)
+                    ? $this->coerceToString($params[$name], $token)
+                    : $token;
             },
             $message,
-        );
-
-        if ($substituted === null) {
-            return $message;
-        }
-
-        return $substituted;
-    }
-
-    /**
-     * @param array<int|string, scalar|Stringable> $params
-     */
-    private function applyBraceNamed(string $message, array $params): string
-    {
-        $substituted = preg_replace_callback(
-            self::BRACE_NAMED_REGEX,
-            function (array $match) use ($params): string {
-                if ($match[0] === '{{' || $match[0] === '}}') {
-                    return $match[0][0];
-                }
-
-                $name = $match[1] ?? '';
-                if ($name === '' || !array_key_exists($name, $params)) {
-                    return $match[0];
-                }
-
-                return $this->coerceToString($params[$name], $match[0]);
-            },
-            $message,
-        );
-
-        if ($substituted === null) {
-            return $message;
-        }
-
-        return $substituted;
+        ) ?? $message;
     }
 
     private function coerceToString(mixed $value, string $token): string

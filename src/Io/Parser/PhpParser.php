@@ -37,7 +37,11 @@ use Throwable;
  * matches the Symfony / Laravel / WordPress conventions for PHP
  * translation files. Consumers MUST treat PHP source files as
  * trusted code (the same way they treat their own classes); never
- * pass content received from untrusted users to this parser.
+ * pass content received from untrusted users to this parser. For
+ * that reason `FormatDetector` does not register it by default.
+ *
+ * The code runs from the temporary copy: `__DIR__` and relative
+ * includes do not point to the original folder.
  *
  * Nested arrays are flattened to dotted keys, matching `JsonParser`.
  * Non-string leaves and non-array returns raise `ParserException`.

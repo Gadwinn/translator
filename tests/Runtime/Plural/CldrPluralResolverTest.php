@@ -187,4 +187,9 @@ final class CldrPluralResolverTest extends TestCase
         // pt-BR not explicitly mapped → falls back to pt
         self::assertSame(PluralCategory::ONE, $this->resolver->resolve(0, 'pt-BR'));
     }
+
+    public function testLowestInteger(): void
+    {
+        self::assertSame(PluralCategory::OTHER, (new CldrPluralResolver())->resolve(PHP_INT_MIN, 'en'));
+    }
 }
