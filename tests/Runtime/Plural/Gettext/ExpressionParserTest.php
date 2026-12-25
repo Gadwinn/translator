@@ -279,4 +279,28 @@ final class ExpressionParserTest extends TestCase
 
         self::assertSame($expected, $node->evaluate($n));
     }
+
+    public function testLengthIsLimited(): void
+    {
+        $longest = 'n' . str_repeat('+n', 511) . ' ';
+        self::assertSame(ExpressionParser::MAX_LENGTH, strlen($longest));
+        self::assertSame(512, ExpressionParser::parse($longest)->evaluate(1));
+
+        $this->expectException(PluralResolutionException::class);
+        $this->expectExceptionMessage('too long');
+        ExpressionParser::parse($longest . ' ');
+    }
+
+    public function testOverflowsRaiseAPackageException(): void
+    {
+        $max = '9223372036854775807';
+        foreach (["$max+n", "-$max-n-n", "$max*2", "(-$max-1)/-1", "-(-$max-1)"] as $expression) {
+            try {
+                ExpressionParser::parse($expression)->evaluate(1);
+                self::fail($expression);
+            } catch (PluralResolutionException $e) {
+                self::assertStringContainsString('overflow', $e->getMessage());
+            }
+        }
+    }
 }

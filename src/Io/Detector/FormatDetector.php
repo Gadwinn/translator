@@ -9,7 +9,6 @@ use G\Translator\Exception\Io\UnsupportedFormatException;
 use G\Translator\Io\Parser\AngularJsonParser;
 use G\Translator\Io\Parser\JsonParser;
 use G\Translator\Io\Parser\ParserInterface;
-use G\Translator\Io\Parser\PhpParser;
 use G\Translator\Io\Parser\PoParser;
 use G\Translator\Io\Parser\XliffParser;
 use G\Translator\Io\Parser\YamlParser;
@@ -48,6 +47,15 @@ use G\Translator\Io\Source\SourceInterface;
  *     `registerSerializer()` with the consumer's own `Format`
  *     value, but since `Format` is a closed enum this is mostly
  *     a build-time customization).
+ *
+ * ## PHP files are executed: opt-in only
+ *
+ * Reading a PHP translation file means running it, so `PhpParser` is
+ * NOT registered: a file sent by a user must never reach `require`
+ * because of its name or content. An application whose PHP files are
+ * its own code registers it explicitly:
+ * `$detector->registerParser(new PhpParser());`. The content of a
+ * source without a known extension is never recognized as PHP.
  *
  * ## Detection strategy
  *
@@ -109,6 +117,14 @@ final class FormatDetector implements DetectorInterface
     {
         $format = $this->detectFormat($source);
         if (!isset($this->parsers[$format->value])) {
+            if ($format === Format::PHP) {
+                throw new UnsupportedFormatException(sprintf(
+                    'Source "%s" is a PHP file, which would be executed: call registerParser(new PhpParser()) '
+                    . 'if every PHP source given to this detector is trusted code.',
+                    $source->identifier(),
+                ));
+            }
+
             throw new UnsupportedFormatException(sprintf(
                 'No parser registered for format "%s" (detected for source "%s").',
                 $format->value,
@@ -145,7 +161,6 @@ final class FormatDetector implements DetectorInterface
         $this->registerParser(new JsonParser());
         $this->registerParser(new AngularJsonParser());
         $this->registerParser(new YamlParser());
-        $this->registerParser(new PhpParser());
         $this->registerParser(new XliffParser());
 
         $this->registerSerializer(new PoSerializer());
@@ -235,10 +250,6 @@ final class FormatDetector implements DetectorInterface
 
         if (str_starts_with($payload, '{') || str_starts_with($payload, '[')) {
             return $this->resolveJsonFlavor($source);
-        }
-
-        if (str_starts_with($payload, '<?php')) {
-            return Format::PHP;
         }
 
         if (str_starts_with($payload, '---') || preg_match('/^[A-Za-z_][A-Za-z0-9_.\-]*\s*:/m', $payload) === 1) {

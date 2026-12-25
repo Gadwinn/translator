@@ -54,6 +54,9 @@ final class Translator implements TranslatorInterface
     private const string PO_HEADER_METADATA = 'po-header';
     private const string PO_PLURAL_FORMS = 'Plural-Forms';
 
+    /** Flags written by the PO parser, see {@see candidates()}. */
+    private const string PO_FLAGS_METADATA = 'flags';
+    private const string PO_FUZZY = 'fuzzy';
     private bool $strict = false;
 
     private LocaleFallbackInterface $fallback;
@@ -84,10 +87,10 @@ final class Translator implements TranslatorInterface
         ?string $locale = null,
         array $params = [],
     ): string {
-        $entry = $this->findEntry($id, $domain, $context, $locale);
-
-        if ($entry !== null) {
-            return $this->placeholderResolver->resolve($entry->content(), $params);
+        foreach ($this->candidates($id, $domain, $context, $locale) as $entry) {
+            if ($entry->content() !== '') {
+                return $this->placeholderResolver->resolve($entry->content(), $params);
+            }
         }
 
         if ($this->strict) {
@@ -118,12 +121,13 @@ final class Translator implements TranslatorInterface
             ? LocaleNormalizer::normalize($locale)
             : $this->fallback->primary();
 
-        $found = $this->locateEntry($id, $domain, $context, $effectiveLocale);
-        $form = $found !== null ? $this->selectPluralForm($found[0], $count, $found[1]) : null;
+        foreach ($this->candidates($id, $domain, $context, $effectiveLocale) as $entryLocale => $entry) {
+            $form = $this->selectPluralForm($entry, $count, $entryLocale);
+            if ($form !== null) {
+                $params = $this->injectCountIfNeeded($form, $count, $params);
 
-        if ($form !== null && $form !== '') {
-            $params = $this->injectCountIfNeeded($form, $count, $params);
-            return $this->placeholderResolver->resolve($form, $params);
+                return $this->placeholderResolver->resolve($form, $params);
+            }
         }
 
         if ($this->strict) {
@@ -163,8 +167,13 @@ final class Translator implements TranslatorInterface
     }
 
     /**
-     * Walks the resolution chain and returns the first matching
-     * entry, or `null` when none was found.
+     * Walks the resolution chain and yields the entries found, keyed by
+     * the locale of their bag: a plural form must be selected with the
+     * rules of that locale, not those of the requested one (an English
+     * fallback entry has no "one" form for 0, which French puts in "one").
+     *
+     * An entry flagged `fuzzy` is skipped: its translation is a guess
+     * waiting for a review, which gettext does not use either.
      *
      * @param non-empty-string $id
      * @param non-empty-string $domain
@@ -172,49 +181,28 @@ final class Translator implements TranslatorInterface
      * @param non-empty-string|null $locale Explicit override; when
      *        non-null, replaces the configured primary while
      *        preserving the explicit chain and auto-parent setting.
+     *
+     * @return iterable<non-empty-string, TranslationEntryInterface>
      */
-    private function findEntry(
+    private function candidates(
         string $id,
         string $domain,
         ?string $context,
         ?string $locale,
-    ): ?TranslationEntryInterface {
-        return $this->locateEntry($id, $domain, $context, $locale)[0] ?? null;
-    }
-
-    /**
-     * Same walk as {@see findEntry()}, also returning the locale of the bag
-     * the entry was found in: a plural form must be selected with the rules
-     * of that locale, not those of the requested one (an English fallback
-     * entry has no "one" form for 0, which French puts in "one").
-     *
-     * @param non-empty-string $id
-     * @param non-empty-string $domain
-     * @param non-empty-string|null $context
-     * @param non-empty-string|null $locale
-     *
-     * @return array{0: TranslationEntryInterface, 1: non-empty-string}|null
-     */
-    private function locateEntry(
-        string $id,
-        string $domain,
-        ?string $context,
-        ?string $locale,
-    ): ?array {
-        $chain = $this->resolveChain($locale);
-
-        foreach ($chain as $candidate) {
-            $bag = $this->registry->find($candidate);
-            if ($bag === null) {
-                continue;
-            }
-            $entry = $bag->find($id, $domain, $context);
-            if ($entry !== null) {
-                return [$entry, $candidate];
+    ): iterable {
+        foreach ($this->resolveChain($locale) as $candidate) {
+            $entry = $this->registry->find($candidate)?->find($id, $domain, $context);
+            if ($entry !== null && !$this->isFuzzy($entry)) {
+                yield $candidate => $entry;
             }
         }
+    }
 
-        return null;
+    private function isFuzzy(TranslationEntryInterface $entry): bool
+    {
+        $flags = $entry->metadata()[self::PO_FLAGS_METADATA] ?? null;
+
+        return is_array($flags) && in_array(self::PO_FUZZY, $flags, true);
     }
 
     /**
@@ -224,7 +212,7 @@ final class Translator implements TranslatorInterface
      */
     private function resolveChain(?string $locale): array
     {
-        if ($locale === null) {
+        if ($locale === null || $locale === $this->fallback->primary()) {
             return $this->fallback->chain();
         }
 
@@ -247,7 +235,7 @@ final class Translator implements TranslatorInterface
             return $entry->content() !== '' ? $entry->content() : null;
         }
 
-        $category = $this->poHeaderCategory($entry, $count) ?? $this->pluralResolver->resolve($count, $locale);
+        $category = $this->poHeaderCategory($entry, $count) ?? $this->resolveCategory($count, $locale);
         $key = $category->value;
         if (isset($forms[$key]) && $forms[$key] !== '') {
             return $forms[$key];
@@ -259,6 +247,27 @@ final class Translator implements TranslatorInterface
         }
 
         return null;
+    }
+
+    /**
+     * A language without a known rule must not break the page: outside
+     * strict mode it follows the most common one (1, else the rest).
+     *
+     * @param non-empty-string $locale
+     *
+     * @throws PluralResolutionException In strict mode.
+     */
+    private function resolveCategory(int $count, string $locale): PluralCategory
+    {
+        try {
+            return $this->pluralResolver->resolve($count, $locale);
+        } catch (PluralResolutionException $e) {
+            if ($this->strict) {
+                throw $e;
+            }
+
+            return $count === 1 ? PluralCategory::ONE : PluralCategory::OTHER;
+        }
     }
 
     /**

@@ -12,6 +12,7 @@ use G\Translator\Io\Detector\FormatDetector;
 use G\Translator\Io\Parser\ParserInterface;
 use G\Translator\Io\Serializer\SerializerInterface;
 use G\Translator\Io\Source\SourceInterface;
+use G\Translator\Io\Parser\PhpParser;
 use G\Translator\Io\Source\StringSource;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -117,12 +118,34 @@ final class FormatDetectorTest extends TestCase
         self::assertSame(Format::ANGULAR_JSON, $detector->detectFormat($source));
     }
 
-    public function testContentFallbackDetectsPhpByOpeningTag(): void
+    /**
+     * @return iterable<string, array{SourceInterface}>
+     */
+    public static function phpSources(): iterable
+    {
+        $code = '<?php throw new \LogicException("executed");';
+        yield 'no extension' => [new StringSource($code)];
+        yield 'unknown extension' => [new StringSource($code, extension: 'tmp')];
+        yield 'php extension' => [new StringSource($code, extension: 'php')];
+    }
+
+    #[DataProvider('phpSources')]
+    public function testPhpIsNeverExecutedByDefault(SourceInterface $source): void
+    {
+        $this->expectException(UnsupportedFormatException::class);
+        (new FormatDetector())->parserFor($source)->parse($source, 'fr');
+    }
+
+    public function testPhpContentIsNotDetectedEvenWithThePhpParser(): void
     {
         $detector = new FormatDetector();
-        $source = new StringSource('<?php return ["hi" => "bonjour"];');
+        $detector->registerParser(new PhpParser());
 
-        self::assertSame(Format::PHP, $detector->detectFormat($source));
+        $source = new StringSource('<?php return ["hi" => "bonjour"];', extension: 'php');
+        self::assertSame('bonjour', $detector->parserFor($source)->parse($source, 'fr')->get('hi')->content());
+
+        $this->expectException(UnsupportedFormatException::class);
+        $detector->parserFor(new StringSource('<?php return ["hi" => "bonjour"];'));
     }
 
     public function testContentFallbackDetectsYamlByKeyColon(): void

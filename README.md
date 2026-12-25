@@ -10,7 +10,7 @@ Pipeline-driven: **Source → Parser → TranslationBag → Engine → Serialize
 
 ## Why another translation library?
 
-- **Zero runtime dependencies.** No PSR adapters, no Guzzle, no Symfony components. Only `php`, `ext-mbstring`, `ext-json`, `ext-curl`.
+- **Zero runtime dependencies.** No PSR adapters, no Guzzle, no Symfony components. Only `php`, `ext-mbstring`, `ext-json`, `ext-curl` (and `ext-dom` to read or write XLIFF).
 - **Pipeline architecture.** Each stage (read, parse, merge, resolve, serialize) is an isolated, swappable interface. No god-object.
 - **Multi-format out of the box.** PO, XLIFF, YAML, JSON, PHP arrays, Angular JSON.
 - **Stacking & merging.** Layer translations from multiple sources with explicit collision strategies. `THROW_ON_CONFLICT` by default — silent overrides require an explicit opt-in.
@@ -24,7 +24,7 @@ Pipeline-driven: **Source → Parser → TranslationBag → Engine → Serialize
 | Item | Value |
 |---|---|
 | PHP | `^8.3` |
-| Extensions | `ext-mbstring`, `ext-json`, `ext-curl` |
+| Extensions | `ext-mbstring`, `ext-json`, `ext-curl`; `ext-dom` for XLIFF |
 | Production dependencies | **None** |
 | License | MIT |
 | Autoloading | PSR-4 (`G\Translator\` → `src/`) |
@@ -64,8 +64,7 @@ use G\Translator\Io\Detector\FormatDetector;
 use G\Translator\Runtime\Translator;
 use G\Translator\Runtime\BagRegistry;
 
-$detector = new FormatDetector(); // ships with all built-in parsers/serializers
-
+$detector = new FormatDetector(); // every built-in parser and serializer, except the PHP parser
 $source = new FileSource(__DIR__ . '/translations/fr_FR.po');
 $bag    = $detector->parserFor($source)->parse($source, locale: 'fr-FR');
 
@@ -77,6 +76,30 @@ $translator->setLocale('fr-FR');
 
 echo $translator->trans('Hello %name%', params: ['name' => 'Alice']);
 // → "Bonjour Alice"
+```
+
+An entry which is not translated yet (empty, or flagged `fuzzy` in a PO file) is ignored, as
+gettext does: the next locale of the chain is tried, then the id is returned.
+
+**PHP files are executed.** Reading a `.php` translation file means running it, so the detector
+refuses PHP unless you register its parser. Do it only when every PHP source given to that
+detector is your own code, never for files sent by users:
+
+```php
+use G\Translator\Io\Parser\PhpParser;
+
+$detector->registerParser(new PhpParser());
+```
+
+**HTML is not escaped.** `trans()`, `plural()` and `__()` return the translation and the values as
+they are. Escape what you print in a page:
+
+```php
+// The translation is plain text
+echo htmlspecialchars($translator->trans('Hello %name%', params: ['name' => $name]));
+
+// The translation holds HTML that you trust: escape the values
+echo $translator->trans('Hello <b>%name%</b>', params: ['name' => htmlspecialchars($name)]);
 ```
 
 ### 2. Plural translation with automatic `{count}` injection
@@ -101,7 +124,8 @@ English fallback entry follows the English rules). For an entry read from a PO f
 every language is handled correctly (Slovenian, Latvian...) without registering anything.
 Other entries use the CLDR rules (every language of the CLDR plural data, 227 codes, checked
 against `plurals.xml` by the test suite), or an expression registered with
-`GettextExpressionPluralResolver::register()`.
+`GettextExpressionPluralResolver::register()`. A language without any rule follows the English
+one, or throws a `PluralResolutionException` in strict mode.
 
 ### 3. Context (`msgctxt`) and domains
 
@@ -175,6 +199,10 @@ $json = $detector->serializerFor(Format::JSON)->serialize($mergedBag);
 file_put_contents('public/i18n/fr-FR.json', $json);
 ```
 
+Only PO files hold plural forms: the other formats export the singular text. The PO serializer
+writes the `Plural-Forms` header of the language when the bag has none, and throws a
+`SerializerException` rather than losing a form.
+
 ### 8. Translate an entire bag with an AI provider
 
 ```php
@@ -200,6 +228,10 @@ $po = $detector->serializerFor(Format::PO)->serialize($targetBag);
 file_put_contents('pl_PL.po', $po);
 ```
 
+`metadata` is optional: `formality` is given to Claude and OpenAI in your own words, and to DeepL
+when it is one of its values (`more`, `less`, `prefer_more`, `prefer_less`); `preserve_html` keeps
+the HTML tags. `CurlHttpClient` sends 10 requests at a time (`maxConcurrency`). An error on one
+request makes the whole batch fail: split a large bag into several.
 `OpenAiProvider` maps each quality to a model (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`
 by default); replace any of them as models change:
 
@@ -236,7 +268,7 @@ use G\Translator\Functions\TranslatorRegistry;
 // Bootstrap once
 TranslatorRegistry::setDefault($translator);
 
-// Anywhere in the app
+// Anywhere in the app (escape with htmlspecialchars() in a page, see section 1)
 echo __('Hello %name%',                 ['name' => 'Alice']);
 echo __d('admin', 'Welcome %name%',     ['name' => 'Alice']);
 echo __n('One apple', '{count} apples', 5);
@@ -257,6 +289,9 @@ TranslatorRegistry::use(null);
 echo __('Edit user');   // uses the default again
 ```
 
+The scope is global and stays active until it is changed: call `use(null)` in a `finally`, so that
+an exception does not leave it to the next request of a long-running worker.
+
 ---
 
 ## Placeholder syntaxes
@@ -269,6 +304,9 @@ Four families are supported simultaneously. **Do not mix families in a single tr
 | Named, brace | ICU / Symfony 6+ | `{name}` | `{{` / `}}` |
 | Positional | `sprintf` | `%s`, `%d` | `%%` |
 | Indexed positional | `sprintf` | `%1$s`, `%2$d` | `%%` |
+
+String keys fill the named placeholders, integer keys the positional ones. A placeholder without a
+value is left as it is, like a width over 999.
 
 Placeholder values MUST be `scalar` or `Stringable`. Passing `null`, arrays, plain objects, or resources throws `InvalidPlaceholderValueException` — this is deliberate to surface upstream bugs.
 

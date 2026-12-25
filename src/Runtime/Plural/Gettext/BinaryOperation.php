@@ -19,7 +19,8 @@ use G\Translator\Exception\Runtime\PluralResolutionException;
  * Division and modulo by zero throw `PluralResolutionException` —
  * the Gettext spec is silent on this case but PHP would otherwise
  * raise a fatal error; we surface it through the package's
- * exception hierarchy instead.
+ * exception hierarchy instead. A result that does not fit in an
+ * integer throws the same exception.
  */
 final readonly class BinaryOperation extends ExpressionNode
 {
@@ -44,9 +45,9 @@ final readonly class BinaryOperation extends ExpressionNode
         $rightValue = $this->right->evaluate($n);
 
         return match ($this->operator) {
-            BinaryOperator::Add            => $leftValue + $rightValue,
-            BinaryOperator::Subtract       => $leftValue - $rightValue,
-            BinaryOperator::Multiply       => $leftValue * $rightValue,
+            BinaryOperator::Add            => $this->integer($leftValue + $rightValue),
+            BinaryOperator::Subtract       => $this->integer($leftValue - $rightValue),
+            BinaryOperator::Multiply       => $this->integer($leftValue * $rightValue),
             BinaryOperator::Divide         => $this->divide($leftValue, $rightValue),
             BinaryOperator::Modulo         => $this->modulo($leftValue, $rightValue),
             BinaryOperator::Equal          => $leftValue === $rightValue ? 1 : 0,
@@ -66,7 +67,8 @@ final readonly class BinaryOperation extends ExpressionNode
             );
         }
 
-        return intdiv($left, $right);
+        // The only quotient out of range, on which intdiv() throws an ArithmeticError
+        return $right === -1 ? $this->integer(-$left) : intdiv($left, $right);
     }
 
     private function modulo(int $left, int $right): int

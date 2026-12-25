@@ -52,8 +52,10 @@ interface TranslatorInterface
      *      `LocaleFallbackInterface`.
      *   2. For each locale, look up an entry matching
      *      `(id, domain, context)` in the registered bag.
-     *   3. First match wins; its content is hydrated with
-     *      `$params` and returned.
+     *   3. The first translated match wins; its content is
+     *      hydrated with `$params` and returned. An entry with an
+     *      empty content is not translated yet: the next locale is
+     *      tried, as if the entry did not exist.
      *   4. If no match: throw `MissingTranslationException`
      *      (strict mode ON) or return `$id` (strict mode OFF).
      *
@@ -95,7 +97,9 @@ interface TranslatorInterface
      *      `(id, domain, context)`.
      *   3. On match: select the plural form using the
      *      `PluralResolverInterface` for `$count` and the
-     *      current locale, then hydrate with `$params`.
+     *      locale of the match, then hydrate with `$params`. When
+     *      that form is empty (not translated), try the next
+     *      locale.
      *   4. If no match: throw `MissingTranslationException`
      *      (strict mode ON) or return the source fallback
      *      (`$id` when `$count == 1`, `$plural` otherwise) —
@@ -149,9 +153,11 @@ interface TranslatorInterface
      *         value is `null` or cannot be coerced to a string.
      * @throws MissingTranslationException When strict mode is
      *         enabled and no translation is found.
-     * @throws PluralResolutionException When the plural resolver
-     *         cannot determine a category for `$count` and the
-     *         active locale.
+     * @throws PluralResolutionException When strict mode is
+     *         enabled and the plural resolver cannot determine a
+     *         category for `$count` and the locale of the entry.
+     *         Otherwise 1 takes the "one" form, any other count
+     *         the "other" one.
      */
     public function plural(
         string $id,

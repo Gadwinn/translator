@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace G\Translator\Runtime\Plural\Gettext;
 
+use G\Translator\Exception\Runtime\PluralResolutionException;
+
 /**
  * Abstract base of the Gettext plural-form AST.
  *
@@ -24,6 +26,23 @@ abstract readonly class ExpressionNode
      * @param int $n The plural count.
      *
      * @return int The expression's integer result.
+     *
+     * @throws PluralResolutionException On a division by zero or an
+     *         integer overflow.
      */
     abstract public function evaluate(int $n): int;
+
+    /**
+     * PHP turns an integer overflow into a float.
+     *
+     * @throws PluralResolutionException
+     */
+    protected function integer(int|float $result): int
+    {
+        if (is_float($result)) {
+            throw new PluralResolutionException('Gettext plural expression integer overflow.');
+        }
+
+        return $result;
+    }
 }

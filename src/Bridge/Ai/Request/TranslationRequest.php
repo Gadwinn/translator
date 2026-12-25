@@ -26,6 +26,16 @@ use G\Translator\Bridge\Ai\Enum\TranslationQuality;
 final readonly class TranslationRequest
 {
     /**
+     * @var non-empty-string Metadata key: level of formality.
+     */
+    public const string FORMALITY = 'formality';
+
+    /**
+     * @var non-empty-string Metadata key: keep the HTML tags as they are.
+     */
+    public const string PRESERVE_HTML = 'preserve_html';
+
+    /**
      * @param non-empty-string $sourceText The source string to
      *        translate (typically the singular form when plurals
      *        are involved).
@@ -47,10 +57,13 @@ final readonly class TranslationRequest
      *        speed/quality/cost trade-off. Default:
      *        `TranslationQuality::STANDARD`.
      * @param array<non-empty-string, mixed> $metadata Free-form
-     *        provider-specific instructions (e.g., glossary IDs,
-     *        formality level, preserve-HTML flag). Providers
-     *        SHOULD document the keys they recognize and ignore
-     *        unknown ones silently.
+     *        provider-specific instructions. The built-in providers
+     *        read `formality` (string: any wording for Claude and
+     *        OpenAI, such as "tu" or "formal"; a DeepL value such as
+     *        `prefer_less` for DeepL) and `preserve_html` (bool: keep
+     *        the HTML tags as they are). Other providers SHOULD
+     *        document the keys they recognize. Unknown keys and
+     *        values are ignored silently.
      */
     public function __construct(
         public string $sourceText,
@@ -61,5 +74,23 @@ final readonly class TranslationRequest
         public TranslationQuality $quality = TranslationQuality::STANDARD,
         public array $metadata = [],
     ) {
+    }
+
+    /**
+     * Requested level of formality, null when it is not given.
+     */
+    public function formality(): ?string
+    {
+        $formality = $this->metadata[self::FORMALITY] ?? null;
+
+        return is_string($formality) && $formality !== '' ? $formality : null;
+    }
+
+    /**
+     * Whether the source holds HTML tags to keep as they are.
+     */
+    public function preservesHtml(): bool
+    {
+        return ($this->metadata[self::PRESERVE_HTML] ?? false) === true;
     }
 }

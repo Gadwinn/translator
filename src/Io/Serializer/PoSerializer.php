@@ -8,6 +8,7 @@ use G\Translator\Bag\TranslationBagInterface;
 use G\Translator\Bag\TranslationEntryInterface;
 use G\Translator\Enum\Format;
 use G\Translator\Enum\PluralCategory;
+use G\Translator\Exception\Io\SerializerException;
 
 /**
  * `SerializerInterface` implementation for GNU Gettext Portable
@@ -21,12 +22,12 @@ use G\Translator\Enum\PluralCategory;
  *   - `metadata['flags']`      → `#,` line (comma-joined tokens).
  *   - `metadata['po-header']`  → the empty-`msgid` header block.
  *
- * The header is emitted as the very first block when ANY entry in
- * the bag carries a `po-header` metadata key. If multiple entries
- * carry distinct headers, the first one encountered wins (in
- * practice the parser writes the same header to every entry, so
- * the choice is observable only when the bag was assembled by
- * hand).
+ * The header is the very first block: gettext refuses a file with
+ * plural forms or non-ASCII texts without it. It is the one carried
+ * by the entries (`po-header` metadata; if they carry distinct
+ * headers, the first one encountered wins), else a minimal one is
+ * generated. A missing or unreadable `Plural-Forms` is generated from
+ * the locale of the bag as soon as an entry is plural.
  *
  * Output format choices:
  *
@@ -35,19 +36,22 @@ use G\Translator\Enum\PluralCategory;
  *     multi-line layout, with one logical line per `\n`. This is
  *     the convention used by Poedit, xgettext, and gettextize.
  *   - Plural forms are emitted in `nplurals` order, indexed by
- *     `msgstr[0]`, `msgstr[1]`, …, mapping back through the same
- *     `GETTEXT_NPLURALS_TO_CATEGORIES` convention used by the
- *     parser.
+ *     `msgstr[0]`, `msgstr[1]`, …: the entries read from a PO file
+ *     map back through the same `GETTEXT_NPLURALS_TO_CATEGORIES`
+ *     convention used by the parser, the others through the CLDR
+ *     categories of the language (see `GettextPluralForms`). A form
+ *     which has no place in the file raises a `SerializerException`:
+ *     it is never dropped silently.
+ *   - Two entries sharing a `msgctxt` and a `msgid` (same id in two
+ *     domains) cannot both be written: `SerializerException`.
  *   - The line separator is `"\n"`; the file is plain UTF-8 with
  *     no BOM.
  */
 final class PoSerializer implements SerializerInterface
 {
-    /**
-     * @var int Default `nplurals` value when the bag's header has
-     *      none. Matches `PoParser::DEFAULT_NPLURALS`.
-     */
-    private const int DEFAULT_NPLURALS = 2;
+    private const string PLURAL_FORMS = 'Plural-Forms';
+    private const string PO_HEADER = 'po-header';
+    private const string SOURCE_PLURAL = 'msgid_plural';
 
     /**
      * Form-index → PluralCategory mapping (same table as
@@ -83,20 +87,21 @@ final class PoSerializer implements SerializerInterface
     ): string {
         $entries = $bag->all($domain);
 
-        $header = $this->extractHeader($entries);
-        $nplurals = $this->resolveNplurals($header);
-
-        $blocks = [];
-        if ($header !== []) {
-            $blocks[] = $this->serializeHeader($header);
-        }
-
-        foreach ($entries as $entry) {
-            $blocks[] = $this->serializeEntry($entry, $nplurals);
-        }
-
-        if ($blocks === []) {
+        if ($entries === []) {
             return '';
+        }
+        $this->assertNoDuplicate($entries);
+
+        $header = $this->extractHeader($entries) ?? $this->defaultHeader($bag->locale());
+        $nplurals = $this->readNplurals($header);
+        $rule = GettextPluralForms::forLocale($bag->locale(), $this->usedCategories($entries));
+        if ($nplurals === null && $this->hasPlural($entries)) {
+            $header[self::PLURAL_FORMS] = $rule->header();
+        }
+
+        $blocks = [$this->serializeHeader($header)];
+        foreach ($entries as $entry) {
+            $blocks[] = $this->serializeEntry($entry, $this->msgstrs($entry, $nplurals, $rule, $header));
         }
 
         // PO blocks MUST be separated by a blank line. `implode` with
@@ -113,41 +118,156 @@ final class PoSerializer implements SerializerInterface
     /**
      * @param list<TranslationEntryInterface> $entries
      *
-     * @return array<non-empty-string, string>
+     * @throws SerializerException
      */
-    private function extractHeader(array $entries): array
+    private function assertNoDuplicate(array $entries): void
+    {
+        $seen = [];
+        foreach ($entries as $entry) {
+            $context = $entry->context() ?? '';
+            if (isset($seen[$context][$entry->id()])) {
+                throw new SerializerException(sprintf(
+                    'PO cannot hold two entries with the msgid "%s" and the same context (different domains): '
+                    . 'serialize one domain at a time.',
+                    $entry->id(),
+                ));
+            }
+            $seen[$context][$entry->id()] = true;
+        }
+    }
+
+    /**
+     * @param list<TranslationEntryInterface> $entries
+     *
+     * @return array<non-empty-string, string>|null
+     */
+    private function extractHeader(array $entries): ?array
     {
         foreach ($entries as $entry) {
-            $header = $entry->metadata()['po-header'] ?? null;
+            $header = $entry->metadata()[self::PO_HEADER] ?? null;
             if (is_array($header) && $header !== []) {
                 /** @var array<non-empty-string, string> $header */
                 return $header;
             }
         }
 
-        return [];
+        return null;
     }
 
     /**
+     * @return array<non-empty-string, string>
+     */
+    private function defaultHeader(string $locale): array
+    {
+        return [
+            'Language' => str_replace('-', '_', $locale),
+            'MIME-Version' => '1.0',
+            'Content-Type' => 'text/plain; charset=UTF-8',
+            'Content-Transfer-Encoding' => '8bit',
+        ];
+    }
+
+    /**
+     * Number of forms of a header, null when it is missing, unreadable
+     * or out of the supported range.
+     *
      * @param array<non-empty-string, string> $header
      */
-    private function resolveNplurals(array $header): int
+    private function readNplurals(array $header): ?int
     {
-        $pluralForms = $header['Plural-Forms'] ?? null;
-        if ($pluralForms === null) {
-            return self::DEFAULT_NPLURALS;
-        }
-
-        if (preg_match('/nplurals\s*=\s*(\d+)/', $pluralForms, $match) !== 1) {
-            return self::DEFAULT_NPLURALS;
+        if (preg_match('/nplurals\s*=\s*(\d+)/', $header[self::PLURAL_FORMS] ?? '', $match) !== 1) {
+            return null;
         }
 
         $value = (int) $match[1];
-        if (!isset(self::GETTEXT_NPLURALS_TO_CATEGORIES[$value])) {
-            return self::DEFAULT_NPLURALS;
+
+        return isset(self::GETTEXT_NPLURALS_TO_CATEGORIES[$value]) ? $value : null;
+    }
+
+    /**
+     * @param list<TranslationEntryInterface> $entries
+     */
+    private function hasPlural(array $entries): bool
+    {
+        foreach ($entries as $entry) {
+            if ($this->isPlural($entry)) {
+                return true;
+            }
         }
 
-        return $value;
+        return false;
+    }
+
+    /**
+     * An untranslated plural entry has no form, but keeps its `msgid_plural`.
+     */
+    private function isPlural(TranslationEntryInterface $entry): bool
+    {
+        return $entry->pluralForms() !== [] || ($entry->metadata()[self::SOURCE_PLURAL] ?? '') !== '';
+    }
+
+    /**
+     * @param list<TranslationEntryInterface> $entries
+     *
+     * @return list<string>
+     */
+    private function usedCategories(array $entries): array
+    {
+        $used = [];
+        foreach ($entries as $entry) {
+            $used += array_filter($entry->pluralForms(), static fn (string $form): bool => $form !== '');
+        }
+
+        return array_keys($used);
+    }
+
+    /**
+     * Values of `msgstr[0]`, `msgstr[1]`…, or null for an entry without plural.
+     *
+     * @param array<non-empty-string, string> $header
+     *
+     * @return non-empty-list<string>|null
+     *
+     * @throws SerializerException When a form has no index in the file.
+     */
+    private function msgstrs(
+        TranslationEntryInterface $entry,
+        ?int $nplurals,
+        GettextPluralForms $rule,
+        array $header,
+    ): ?array {
+        if (!$this->isPlural($entry)) {
+            return null;
+        }
+
+        $fromPo = isset($entry->metadata()[self::PO_HEADER]);
+        if ($nplurals === null || (!$fromPo && $rule->matches($header[self::PLURAL_FORMS] ?? ''))) {
+            $categories = $rule->categories;
+        } else {
+            $categories = array_map(
+                static fn (PluralCategory $category): string => $category->value,
+                self::GETTEXT_NPLURALS_TO_CATEGORIES[$nplurals],
+            );
+        }
+
+        $forms = $entry->pluralForms();
+        foreach (array_diff(array_keys($forms), $categories) as $category) {
+            // A category the language never uses for a whole number (the
+            // "many" of the Czech fractions) is not a loss
+            $used = !$rule->known || in_array($category, $rule->categories, true);
+            if ($used && $forms[$category] !== '') {
+                throw new SerializerException(sprintf(
+                    'The "%s" form of the entry "%s" has no index in the Plural-Forms "%s" of the PO file.',
+                    $category,
+                    $entry->id(),
+                    $header[self::PLURAL_FORMS] ?? '',
+                ));
+            }
+        }
+
+        $default = $forms[PluralCategory::OTHER->value] ?? $entry->content();
+
+        return array_map(static fn (string $category): string => $forms[$category] ?? $default, $categories);
     }
 
     /**
@@ -170,7 +290,10 @@ final class PoSerializer implements SerializerInterface
         return implode("\n", $lines);
     }
 
-    private function serializeEntry(TranslationEntryInterface $entry, int $nplurals): string
+    /**
+     * @param non-empty-list<string>|null $msgstrs Plural forms, null without plural.
+     */
+    private function serializeEntry(TranslationEntryInterface $entry, ?array $msgstrs): string
     {
         $metadata = $entry->metadata();
         $lines = [];
@@ -203,8 +326,7 @@ final class PoSerializer implements SerializerInterface
 
         $lines[] = $this->serializeString('msgid', $entry->id());
 
-        $pluralForms = $entry->pluralForms();
-        if ($pluralForms === []) {
+        if ($msgstrs === null) {
             $lines[] = $this->serializeString('msgstr', $entry->content());
             return implode("\n", $lines);
         }
@@ -212,9 +334,7 @@ final class PoSerializer implements SerializerInterface
         $sourcePlural = $this->extractSourcePlural($entry);
         $lines[] = $this->serializeString('msgid_plural', $sourcePlural);
 
-        $categories = self::GETTEXT_NPLURALS_TO_CATEGORIES[$nplurals];
-        foreach ($categories as $index => $category) {
-            $value = $pluralForms[$category->value] ?? '';
+        foreach ($msgstrs as $index => $value) {
             $lines[] = $this->serializeString(sprintf('msgstr[%d]', $index), $value);
         }
 
@@ -263,7 +383,7 @@ final class PoSerializer implements SerializerInterface
     private function extractSourcePlural(TranslationEntryInterface $entry): string
     {
         $metadata = $entry->metadata();
-        $candidate = $metadata['msgid_plural'] ?? null;
+        $candidate = $metadata[self::SOURCE_PLURAL] ?? null;
         if (is_string($candidate) && $candidate !== '') {
             return $candidate;
         }

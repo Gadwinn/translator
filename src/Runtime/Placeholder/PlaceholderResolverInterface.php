@@ -40,6 +40,9 @@ use Stringable;
  * upstream bugs (e.g., an unassigned variable being passed as a
  * placeholder).
  *
+ * Values are inserted as given: a resolver does NOT escape them for
+ * HTML unless it documents it.
+ *
  * Resolvers MUST be stateless.
  */
 interface PlaceholderResolverInterface

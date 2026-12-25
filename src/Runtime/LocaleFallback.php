@@ -48,6 +48,10 @@ final class LocaleFallback implements LocaleFallbackInterface
     private bool $autoParent = false;
 
     /**
+     * @var non-empty-list<non-empty-string>|null Last computed chain, null after a change.
+     */
+    private ?array $chain = null;
+    /**
      * @param non-empty-string $primary Initial primary locale. Will
      *        be normalized to canonical BCP-47.
      *
@@ -62,6 +66,7 @@ final class LocaleFallback implements LocaleFallbackInterface
     public function setPrimary(string $locale): void
     {
         $this->primary = LocaleNormalizer::normalize($locale);
+        $this->chain = null;
     }
 
     public function primary(): string
@@ -79,9 +84,6 @@ final class LocaleFallback implements LocaleFallbackInterface
 
         foreach ($locales as $locale) {
             $canonical = LocaleNormalizer::normalize($locale);
-            if ($canonical === $this->primary) {
-                continue;
-            }
             if (isset($seen[$canonical])) {
                 continue;
             }
@@ -89,7 +91,10 @@ final class LocaleFallback implements LocaleFallbackInterface
             $normalized[] = $canonical;
         }
 
+        // The primary locale is only left out when the chain is read: it may
+        // change later (a chain set at startup, a locale set per request).
         $this->explicitChain = $normalized;
+        $this->chain = null;
     }
 
     /**
@@ -97,12 +102,13 @@ final class LocaleFallback implements LocaleFallbackInterface
      */
     public function explicitChain(): array
     {
-        return $this->explicitChain;
+        return array_values(array_diff($this->explicitChain, [$this->primary]));
     }
 
     public function setAutoParent(bool $enabled): void
     {
         $this->autoParent = $enabled;
+        $this->chain = null;
     }
 
     public function isAutoParentEnabled(): bool
@@ -115,6 +121,10 @@ final class LocaleFallback implements LocaleFallbackInterface
      */
     public function chain(): array
     {
+        if ($this->chain !== null) {
+            return $this->chain;
+        }
+
         $chain = [];
         $seen = [];
 
@@ -125,7 +135,7 @@ final class LocaleFallback implements LocaleFallbackInterface
         }
 
         /** @var non-empty-list<non-empty-string> $chain */
-        return $chain;
+        return $this->chain = $chain;
     }
 
     /**

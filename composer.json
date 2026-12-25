@@ -29,6 +29,9 @@
         "povils/phpmnd": "*",
         "squizlabs/php_codesniffer": "*"
     },
+    "suggest": {
+        "ext-dom": "Required to read or write XLIFF files"
+    },
     "config": {
         "allow-plugins": {
             "phpdocumentor/shim": true

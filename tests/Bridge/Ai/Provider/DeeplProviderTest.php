@@ -290,4 +290,45 @@ final class DeeplProviderTest extends TestCase
     {
         return new HttpResponse(200, ['content-type' => 'application/json'], $body);
     }
+
+    public function testFormalityAndHtmlAreSent(): void
+    {
+        $answer = json_encode(['translations' => [['text' => '<b>Salut</b>']]], JSON_THROW_ON_ERROR);
+        $http = new StubHttpClient();
+        $http->enqueueResponse(self::successResponse($answer));
+        $http->enqueueResponse(self::successResponse($answer));
+        $provider = new DeeplProvider($http, 'k');
+
+        foreach (['prefer_less', 'tu'] as $formality) {
+            $provider->translate(new TranslationRequest(
+                sourceText: '<b>Hi</b>',
+                sourceLocale: 'en',
+                targetLocale: 'fr',
+                metadata: ['formality' => $formality, 'preserve_html' => true],
+            ));
+        }
+
+        $payloads = array_map(static fn ($sent): mixed => json_decode($sent->body ?? '', true), $http->sent);
+        self::assertSame('prefer_less', $payloads[0]['formality']);
+        self::assertSame('html', $payloads[0]['tag_handling']);
+        self::assertArrayNotHasKey('formality', $payloads[1], 'DeepL refuses an unknown value');
+    }
+
+    public function testEmptyTranslationIsRejected(): void
+    {
+        $http = new StubHttpClient();
+        $http->enqueueResponse(self::successResponse('{"translations":[{"text":""}]}'));
+
+        $this->expectException(AiProviderException::class);
+        (new DeeplProvider($http, 'k'))->translate(self::sampleRequest());
+    }
+
+    public function testBlankTextStaysBlank(): void
+    {
+        $http = new StubHttpClient();
+        $http->enqueueResponse(self::successResponse('{"translations":[{"text":" "}]}'));
+
+        $result = (new DeeplProvider($http, 'k'))->translate(new TranslationRequest(' ', 'en', 'fr'));
+        self::assertSame(' ', $result->translatedText);
+    }
 }

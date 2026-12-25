@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace G\Translator\Tests\Io\Roundtrip;
 
 use G\Translator\Bag\TranslationBag;
+use G\Translator\Bag\TranslationBagInterface;
 use G\Translator\Bag\TranslationEntry;
+use G\Translator\Exception\Bag\DuplicateEntryException;
 use G\Translator\Exception\Io\ParserException;
 use G\Translator\Exception\Io\SerializerException;
 use G\Translator\Io\Parser\XliffParser;
@@ -348,5 +350,107 @@ final class XliffRoundtripTest extends TestCase
         $bag->add(new TranslationEntry(id: 'hello', content: 'Bonjour'));
 
         self::assertStringContainsString('source-language="en"', (new XliffSerializer())->serialize($bag));
+    }
+
+    private static function parse12(string $body): TranslationBagInterface
+    {
+        return (new XliffParser())->parse(new StringSource('<xliff version="1.2">' . $body . '</xliff>'), 'fr');
+    }
+
+    private static function parse20(string $body): TranslationBagInterface
+    {
+        return (new XliffParser())->parse(new StringSource('<xliff version="2.0">' . $body . '</xliff>'), 'fr');
+    }
+
+    public function testUnitsInsideGroups(): void
+    {
+        $unit = '<trans-unit id="%1$s"><target>%1$s</target></trans-unit>';
+        $bag = self::parse12('<file><body>' . sprintf($unit, 'a') . '<group>' . sprintf($unit, 'b')
+            . '<group>' . sprintf($unit, 'c') . '</group></group></body></file>');
+        self::assertCount(3, $bag);
+
+        $bag = self::parse20('<file id="f"><group id="g"><group id="h"><unit id="d"><segment><source>D</source>'
+            . '<target>dé</target></segment></unit></group></group></file>');
+        self::assertSame('dé', $bag->get('d')->content());
+    }
+
+    public function testSegmentsAreJoined(): void
+    {
+        $bag = self::parse20('<file id="f"><unit id="a"><segment><source>One.</source><target>Un.</target></segment>'
+            . '<ignorable><source> </source></ignorable>'
+            . '<segment><source>Two.</source><target>Deux.</target></segment></unit>'
+            . '<unit id="b"><segment><source>One. </source><target>Un. </target></segment>'
+            . '<segment><source>Two.</source></segment></unit></file>');
+
+        self::assertSame('Un. Deux.', $bag->get('a')->content());
+        self::assertSame('One. Two.', $bag->get('a')->metadata()['source']);
+        self::assertSame('', $bag->get('b')->content(), 'half a sentence is not a translation');
+        self::assertSame('One. Two.', $bag->get('b')->metadata()['source']);
+    }
+
+    public function testInlineElementsAreNotLost(): void
+    {
+        $bag = self::parse12('<file><body><trans-unit id="a"><target>Salut <x id="INTERPOLATION"/> '
+            . '<x id="N" equiv-text="{{ n }}"/> <g id="1">gras<!-- no --></g><![CDATA[ & ]]>!</target></trans-unit>'
+            . '</body></file>');
+
+        self::assertSame('Salut <x id="INTERPOLATION"/> {{ n }} gras & !', $bag->get('a')->content());
+    }
+
+    public function testEmptyWrapperIsEmpty(): void
+    {
+        $bag = self::parse12('<file><body><trans-unit id="a"><target>Salut<g id="1"/><mrk mtype="seg"></mrk>!</target>'
+            . '</trans-unit></body></file>');
+
+        self::assertSame('Salut!', $bag->get('a')->content());
+    }
+
+    public function testSameIdInTwoFiles(): void
+    {
+        $file = '<file><body><trans-unit id="ok"><target>%s</target></trans-unit></body></file>';
+        self::assertCount(1, self::parse12(sprintf($file, 'OK') . sprintf($file, 'OK')));
+
+        $this->expectException(DuplicateEntryException::class);
+        self::parse12(sprintf($file, 'OK') . sprintf($file, 'Valider'));
+    }
+
+    public function testDocumentTypeIsRejected(): void
+    {
+        $this->expectException(ParserException::class);
+        $this->expectExceptionMessage('DOCTYPE');
+        (new XliffParser())->parse(
+            new StringSource('<!DOCTYPE x [<!ENTITY e "boom">]><xliff version="1.2"/>'),
+            'fr',
+        );
+    }
+
+    public function testXmlErrorIsExplained(): void
+    {
+        $this->expectException(ParserException::class);
+        $this->expectExceptionMessageMatches('/mismatch.*line 2/');
+        (new XliffParser())->parse(new StringSource("<xliff version=\"1.2\">\n</file>"), 'fr');
+    }
+
+    public function testUtf16File(): void
+    {
+        $xml = '<?xml version="1.0" encoding="UTF-16"?><xliff version="1.2"><file><body><trans-unit id="a">'
+            . '<target>été</target></trans-unit></body></file></xliff>' . "\n";
+        $utf16 = "\xFF\xFE" . mb_convert_encoding($xml, 'UTF-16LE', 'UTF-8');
+
+        self::assertSame('été', (new XliffParser())->parse(new StringSource($utf16), 'fr')->get('a')->content());
+    }
+
+    public function testInvalidUtf8AndNonCharactersAreRejected(): void
+    {
+        foreach (["\xE9t\xE9", "a\u{FFFE}"] as $content) {
+            $bag = new TranslationBag('fr');
+            $bag->add(new TranslationEntry(id: 'k', content: $content));
+            try {
+                (new XliffSerializer())->serialize($bag);
+                self::fail('The file would not be readable.');
+            } catch (SerializerException $e) {
+                self::assertStringContainsString('"k"', $e->getMessage());
+            }
+        }
     }
 }
