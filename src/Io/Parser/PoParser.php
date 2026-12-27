@@ -11,6 +11,7 @@ use G\Translator\Enum\Format;
 use G\Translator\Enum\PluralCategory;
 use G\Translator\Exception\Io\ParserException;
 use G\Translator\Io\Source\SourceInterface;
+use ValueError;
 
 /**
  * `ParserInterface` implementation for GNU Gettext Portable Object
@@ -30,6 +31,14 @@ use G\Translator\Io\Source\SourceInterface;
  *   - Escape sequences (`\n`, `\t`, `\r`, `\\`, `\"`).
  *   - PO header (the entry whose `msgid` is empty) including
  *     `Plural-Forms` / `Language` / `Project-Id-Version` etc.
+ *
+ * As in gettext, blank lines mean nothing: an entry ends where the
+ * next one begins. Entries flagged `fuzzy` are kept, with their flag:
+ * the translator does not use them (`msgfmt` leaves them out too).
+ *
+ * The content MUST be UTF-8. Another charset declared by the header
+ * is converted when `ext-mbstring` knows it, else refused, like a
+ * content which is not valid UTF-8.
  *
  * ## Metadata schema
  *
@@ -78,6 +87,23 @@ final class PoParser implements ParserInterface
      */
     private const int DEFAULT_NPLURALS = 2;
 
+    private const array EMPTY_BLOCK = [
+        'comments'   => [],
+        'extracted'  => [],
+        'references' => [],
+        'flags'      => [],
+        'context'    => null,
+        'id'         => null,
+        'plural'     => null,
+        'msgstr'     => [],
+    ];
+
+    /**
+     * @var non-empty-string Charset declared by the header.
+     */
+    private const string CHARSET_PATTERN = '/^[ \t]*"Content-Type:[^"\n]*?charset=([\w.:\-]+)/mi';
+
+    private const array UTF8_CHARSETS = ['UTF-8', 'UTF8', 'US-ASCII', 'ASCII', 'CHARSET'];
     /**
      * @var int Maximum `nplurals` value supported. Matches
      *      `GettextExpressionPluralResolver::MAX_NPLURALS`.
@@ -120,18 +146,11 @@ final class PoParser implements ParserInterface
         string $domain = 'messages',
     ): TranslationBagInterface {
         $bag = new TranslationBag($locale);
-        $content = $this->stripBom($source->read());
-        $blocks = $this->splitIntoBlocks($content);
-
+        $content = $this->toUtf8($this->stripBom($source->read()), $source->identifier());
         $header = [];
         $nplurals = self::DEFAULT_NPLURALS;
 
-        foreach ($blocks as $block) {
-            $parsed = $this->parseBlock($block, $source->identifier());
-            if ($parsed === null) {
-                continue;
-            }
-
+        foreach ($this->readBlocks($content, $source->identifier()) as $parsed) {
             if ($this->isHeaderBlock($parsed)) {
                 $header = $this->parseHeader($parsed['msgstr'][0] ?? '');
                 $nplurals = $this->resolveNplurals($header);
@@ -159,38 +178,44 @@ final class PoParser implements ParserInterface
     }
 
     /**
-     * @return list<list<string>> Each inner list is the non-blank
-     *         lines of one block (line endings already stripped).
+     * @param non-empty-string $sourceIdentifier
+     *
+     * @throws ParserException
      */
-    private function splitIntoBlocks(string $content): array
+    private function toUtf8(string $content, string $sourceIdentifier): string
     {
-        $normalized = str_replace(["\r\n", "\r"], "\n", $content);
-        $lines = explode("\n", $normalized);
-
-        $blocks = [];
-        $current = [];
-        foreach ($lines as $line) {
-            if (trim($line) === '') {
-                if ($current !== []) {
-                    $blocks[] = $current;
-                    $current = [];
-                }
-                continue;
+        // "CHARSET" is the placeholder of the xgettext templates
+        if (
+            preg_match(self::CHARSET_PATTERN, $content, $match, PREG_OFFSET_CAPTURE) === 1
+            && !in_array(strtoupper($match[1][0]), self::UTF8_CHARSETS, true)
+        ) {
+            [$charset, $offset] = $match[1];
+            // The header must tell the truth once the file is written again
+            $content = substr_replace($content, 'UTF-8', $offset, strlen($charset));
+            try {
+                $content = (string) mb_convert_encoding($content, 'UTF-8', $charset);
+            } catch (ValueError $e) {
+                throw new ParserException(sprintf(
+                    'PO source "%s": unsupported charset "%s", convert the file to UTF-8 (msgconv --to-code=UTF-8).',
+                    $sourceIdentifier,
+                    $charset,
+                ), 0, $e);
             }
-            $current[] = $line;
         }
 
-        if ($current !== []) {
-            $blocks[] = $current;
+        if (!mb_check_encoding($content, 'UTF-8')) {
+            throw new ParserException(sprintf('PO source "%s": the content is not valid UTF-8.', $sourceIdentifier));
         }
 
-        return $blocks;
+        return $content;
     }
 
     /**
-     * @param list<string> $lines
+     * Reads the entries one by one.
      *
-     * @return array{
+     * @param non-empty-string $sourceIdentifier
+     *
+     * @return iterable<array{
      *     comments: list<non-empty-string>,
      *     extracted: list<non-empty-string>,
      *     references: list<non-empty-string>,
@@ -199,27 +224,39 @@ final class PoParser implements ParserInterface
      *     id: string,
      *     plural: string|null,
      *     msgstr: array<int, string>
-     * }|null
+     * }>
+     *
+     * @throws ParserException
      */
-    private function parseBlock(array $lines, string $sourceIdentifier): ?array
+    private function readBlocks(string $content, string $sourceIdentifier): iterable
     {
-        $block = [
-            'comments'   => [],
-            'extracted'  => [],
-            'references' => [],
-            'flags'      => [],
-            'context'    => null,
-            'id'         => null,
-            'plural'     => null,
-            'msgstr'     => [],
-        ];
+        $block = self::EMPTY_BLOCK;
 
         /** @var non-empty-string|null $lastDirective */
         $lastDirective = null;
         /** @var int|null $lastMsgstrIndex */
         $lastMsgstrIndex = null;
 
-        foreach ($lines as $line) {
+        foreach (explode("\n", str_replace(["\r\n", "\r"], "\n", $content)) as $rawLine) {
+            $line = trim($rawLine);
+            if ($line === '') {
+                continue;
+            }
+
+            if ($this->opensNextBlock($line, $block)) {
+                yield from $this->completeBlock($block);
+                $block = self::EMPTY_BLOCK;
+                $lastDirective = null;
+            }
+
+            if ($block['id'] === null && preg_match('/^msg(?:str|id_plural)\b/', $line) === 1) {
+                throw new ParserException(sprintf(
+                    'PO source "%s": "%s" comes before any msgid.',
+                    $sourceIdentifier,
+                    $line,
+                ));
+            }
+
             if (str_starts_with($line, '#')) {
                 $this->ingestCommentLine($line, $block);
                 continue;
@@ -277,12 +314,60 @@ final class PoParser implements ParserInterface
             ));
         }
 
-        if ($block['id'] === null) {
-            return null;
-        }
+        yield from $this->completeBlock($block);
+    }
 
-        /** @var array{comments: list<non-empty-string>, extracted: list<non-empty-string>, references: list<non-empty-string>, flags: list<non-empty-string>, context: non-empty-string|null, id: string, plural: string|null, msgstr: array<int, string>} $block */
-        return $block;
+    /**
+     * Whether a line belongs to the entry after the current one: a
+     * comment or a directive which comes too late for this one.
+     *
+     * @param array{
+     *     comments: list<non-empty-string>,
+     *     extracted: list<non-empty-string>,
+     *     references: list<non-empty-string>,
+     *     flags: list<non-empty-string>,
+     *     context: string|null,
+     *     id: string|null,
+     *     plural: string|null,
+     *     msgstr: array<int, string>
+     * } $block
+     */
+    private function opensNextBlock(string $line, array $block): bool
+    {
+        return match (true) {
+            str_starts_with($line, '#')       => $block['msgstr'] !== [],
+            str_starts_with($line, 'msgctxt') => $block['id'] !== null || $block['context'] !== null,
+            preg_match('/^msgid\s/', $line) === 1 => $block['id'] !== null,
+            default                           => false,
+        };
+    }
+
+    /**
+     * @param array{
+     *     comments: list<non-empty-string>,
+     *     extracted: list<non-empty-string>,
+     *     references: list<non-empty-string>,
+     *     flags: list<non-empty-string>,
+     *     context: string|null,
+     *     id: string|null,
+     *     plural: string|null,
+     *     msgstr: array<int, string>
+     * } $block
+     *
+     * @return list<array{
+     *     comments: list<non-empty-string>,
+     *     extracted: list<non-empty-string>,
+     *     references: list<non-empty-string>,
+     *     flags: list<non-empty-string>,
+     *     context: string|null,
+     *     id: string,
+     *     plural: string|null,
+     *     msgstr: array<int, string>
+     * }> The entry, nothing for comments alone.
+     */
+    private function completeBlock(array $block): array
+    {
+        return $block['id'] === null ? [] : [$block];
     }
 
     /**
@@ -342,13 +427,17 @@ final class PoParser implements ParserInterface
             }
             return;
         }
-        if (str_starts_with($line, '#|') || str_starts_with($line, '#~')) {
-            // Previous-msgid (`#|`) and obsolete (`#~`) lines are
-            // recognized but ignored; preserving them is out of scope
-            // for the canonical model.
+        // Previous-msgid (`#|`) and obsolete (`#~`) lines are
+        // recognized but ignored; preserving them is out of scope
+        // for the canonical model.
+        if (str_starts_with($line, '#|')) {
             return;
         }
-
+        if (str_starts_with($line, '#~')) {
+            // The comments and flags above belong to the obsolete entry
+            $block = self::EMPTY_BLOCK;
+            return;
+        }
         // Plain translator comment `#` or `# something`.
         $value = ltrim(substr($line, 1));
         if ($value !== '') {
@@ -386,17 +475,13 @@ final class PoParser implements ParserInterface
         string $piece,
     ): void {
         match ($lastDirective) {
-            'context' => $block['context'] = ($block['context'] ?? '') . $piece,
-            'id'      => $block['id'] = ($block['id'] ?? '') . $piece,
-            'plural'  => $block['plural'] = ($block['plural'] ?? '') . $piece,
-            'msgstr'  => $block['msgstr'][$lastMsgstrIndex ?? 0] =
-                ($block['msgstr'][$lastMsgstrIndex ?? 0] ?? '') . $piece,
+            // ".=" appends in place: a long text stays linear to read
+            'context' => $block['context'] .= $piece,
+            'id'      => $block['id'] .= $piece,
+            'plural'  => $block['plural'] .= $piece,
+            'msgstr'  => $block['msgstr'][$lastMsgstrIndex ?? 0] .= $piece,
             default   => null,
         };
-
-        if ($block['context'] === '') {
-            $block['context'] = null;
-        }
     }
 
     /**

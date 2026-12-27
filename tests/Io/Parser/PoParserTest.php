@@ -475,4 +475,77 @@ final class PoParserTest extends TestCase
         $this->expectExceptionMessage('non-header entry with empty msgid');
         (new PoParser())->parse($source, 'en');
     }
+
+    public function testBlankLinesMeanNothing(): void
+    {
+        $po = "msgid \"a\"\nmsgstr \"A\"\nmsgid \"b\"\nmsgstr \"B\"\n#, fuzzy\nmsgid \"c\"\n\nmsgstr \"C\"\n\n"
+            . "# note\n\nmsgctxt \"x\"\nmsgid \"d\"\nmsgstr \"\"\n\n  \"D\"\nmsgctxt \"y\"\nmsgid \"d\"\nmsgstr \"E\"\n";
+        $bag = (new PoParser())->parse(new StringSource($po), 'fr');
+
+        self::assertCount(5, $bag);
+        self::assertSame('A', $bag->get('a')->content());
+        self::assertSame('B', $bag->get('b')->content());
+        self::assertSame('C', $bag->get('c')->content());
+        self::assertSame(['fuzzy'], $bag->get('c')->metadata()['flags']);
+        self::assertSame('D', $bag->get('d', context: 'x')->content());
+        self::assertSame(['note'], $bag->get('d', context: 'x')->metadata()['comments']);
+        self::assertSame('E', $bag->get('d', context: 'y')->content());
+    }
+
+    public function testCommentsOfAnObsoleteEntryDoNotLeak(): void
+    {
+        $po = "#, fuzzy\n#~ msgid \"old\"\n#~ msgstr \"vieux\"\n\nmsgid \"a\"\nmsgstr \"A\"\n";
+
+        self::assertSame([], (new PoParser())->parse(new StringSource($po), 'fr')->get('a')->metadata());
+    }
+
+    public function testTranslationWithoutMsgidIsRejected(): void
+    {
+        $this->expectException(ParserException::class);
+        (new PoParser())->parse(new StringSource("msgstr \"lost\"\n"), 'fr');
+    }
+
+    public function testDeclaredCharsetIsConverted(): void
+    {
+        $po = "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=ISO-8859-1\\n\"\n\nmsgid \"summer\"\nmsgstr \"\xE9t\xE9\"\n";
+        $entry = (new PoParser())->parse(new StringSource($po), 'fr')->get('summer');
+
+        self::assertSame('été', $entry->content());
+        self::assertSame(['Content-Type' => 'text/plain; charset=UTF-8'], $entry->metadata()['po-header']);
+    }
+
+    public function testLongRunOfBlankLinesIsReadInLinearTime(): void
+    {
+        $start = hrtime(true);
+        $bag = (new PoParser())->parse(new StringSource(str_repeat("\n", 200_000) . "msgid \"a\"\nmsgstr \"A\"\n"), 'fr');
+
+        self::assertSame('A', $bag->get('a')->content());
+        self::assertLessThan(2.0, (hrtime(true) - $start) / 1e9);
+    }
+
+    public function testInvalidEncodingIsRejected(): void
+    {
+        $sources = [
+            "msgid \"a\"\nmsgstr \"\xE9\"\n",
+            "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=KLINGON-1\\n\"\n",
+        ];
+        foreach ($sources as $po) {
+            try {
+                (new PoParser())->parse(new StringSource($po), 'fr');
+                self::fail('The encoding must be rejected.');
+            } catch (ParserException $e) {
+                self::assertMatchesRegularExpression('/UTF-8/', $e->getMessage());
+            }
+        }
+    }
+
+    public function testLongTextIsReadInLinearTime(): void
+    {
+        $po = "msgid \"a\"\nmsgstr \"\"\n" . str_repeat("\"0123456789\"\n", 200_000);
+        $start = hrtime(true);
+        $entry = (new PoParser())->parse(new StringSource($po), 'fr')->get('a');
+
+        self::assertSame(2_000_000, strlen($entry->content()));
+        self::assertLessThan(5.0, (hrtime(true) - $start) / 1e9, 'took 13 s when quadratic');
+    }
 }

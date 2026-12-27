@@ -10,6 +10,12 @@ use G\Translator\Bridge\Ai\BagTranslator;
 use G\Translator\Bridge\Ai\Enum\TranslationQuality;
 use G\Translator\Bridge\Ai\Result\TranslationResult;
 use G\Translator\Enum\PluralCategory;
+use G\Translator\Io\Parser\PoParser;
+use G\Translator\Io\Serializer\PoSerializer;
+use G\Translator\Io\Source\StringSource;
+use G\Translator\Runtime\BagRegistry;
+use G\Translator\Runtime\LocaleFallback;
+use G\Translator\Runtime\Translator;
 use G\Translator\Tests\Stub\StubAiProvider;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
@@ -157,5 +163,57 @@ final class BagTranslatorTest extends TestCase
         $translator = new BagTranslator($provider);
 
         self::assertSame($provider, $translator->provider());
+    }
+
+    public function testPluralOfAKeyedSourceSendsItsRealForms(): void
+    {
+        $provider = new StubAiProvider();
+        $bag = new TranslationBag('en');
+        $bag->add(new TranslationEntry(
+            id: 'cart.items',
+            pluralForms: [PluralCategory::ONE->value => 'One item', PluralCategory::OTHER->value => '{count} items'],
+            metadata: ['msgid_plural' => 'cart.items.plural'],
+        ));
+
+        (new BagTranslator($provider))->translateBag($bag, 'fr');
+
+        self::assertSame('One item', $provider->received[0]->sourceText);
+        self::assertSame('{count} items', $provider->received[0]->sourcePluralText);
+    }
+
+    public function testFuzzySourceSendsItsIdAndDropsTheFlag(): void
+    {
+        $provider = new StubAiProvider();
+        $bag = new TranslationBag('en');
+        $bag->add(new TranslationEntry(
+            id: 'Delete',
+            content: 'Save',
+            metadata: ['flags' => ['fuzzy', 'c-format']],
+        ));
+
+        $target = (new BagTranslator($provider))->translateBag($bag, 'fr');
+
+        self::assertSame('Delete', $provider->received[0]->sourceText);
+        self::assertSame(['c-format'], $target->get('Delete')->metadata()['flags']);
+    }
+
+    public function testPolishPluralFormsSurviveThePoFile(): void
+    {
+        $forms = ['one' => '{count} plik', 'few' => '{count} pliki', 'many' => '{count} plików', 'other' => '{count} pliku'];
+        $provider = new StubAiProvider();
+        $provider->setResponse('One file', new TranslationResult('{count} plik', $forms));
+        $bag = new TranslationBag('en');
+        $bag->add(new TranslationEntry(id: 'One file', metadata: ['msgid_plural' => '{count} files']));
+
+        $po = (new PoSerializer())->serialize((new BagTranslator($provider))->translateBag($bag, 'pl-PL'));
+        $registry = new BagRegistry();
+        $registry->register('pl-PL', (new PoParser())->parse(new StringSource($po), 'pl-PL'));
+        $translator = new Translator($registry, new LocaleFallback('pl-PL'));
+
+        $actual = array_map(
+            static fn (int $count): string => $translator->plural('One file', '{count} files', $count),
+            [1, 2, 5, 12, 22, 25],
+        );
+        self::assertSame(['1 plik', '2 pliki', '5 plików', '12 plików', '22 pliki', '25 plików'], $actual);
     }
 }

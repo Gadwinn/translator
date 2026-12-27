@@ -371,4 +371,13 @@ final class YamlRoundtripTest extends TestCase
         $reparsed = (new YamlParser())->parse(new StringSource($out), 'en');
         self::assertSame("bell\x07 esc\x1B del\x7F", $reparsed->get('k')->content());
     }
+
+    public function testLongRunOfSpacesIsReadInLinearTime(): void
+    {
+        $start = hrtime(true);
+        $bag = (new YamlParser())->parse(new StringSource('a: b' . str_repeat(' ', 300_000) . "c # note\n"), 'fr');
+
+        self::assertSame('b' . str_repeat(' ', 300_000) . 'c', $bag->get('a')->content());
+        self::assertLessThan(3.0, (hrtime(true) - $start) / 1e9, 'took over 20 s when quadratic');
+    }
 }

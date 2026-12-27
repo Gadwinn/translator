@@ -8,6 +8,7 @@ use G\Translator\Bag\TranslationBag;
 use G\Translator\Bag\TranslationEntry;
 use G\Translator\Enum\PluralCategory;
 use G\Translator\Exception\Runtime\MissingTranslationException;
+use G\Translator\Exception\Runtime\PluralResolutionException;
 use G\Translator\Io\Parser\PoParser;
 use G\Translator\Io\Source\StringSource;
 use G\Translator\Runtime\BagRegistry;
@@ -181,26 +182,82 @@ final class TranslatorTest extends TestCase
         self::assertFalse($this->translator->isStrict());
     }
 
-    /**
-     * Contract-literal test: the interface says "first match wins;
-     * its content is hydrated with `$params` and returned". An entry
-     * with empty content IS a match, so it short-circuits the chain
-     * and returns its empty content unchanged — it does NOT cause
-     * silent fall-through to lower-priority locales.
-     *
-     * If a project wants empty translations to fall through, the
-     * intended mechanism is to omit the entry from the bag entirely
-     * (rather than storing it with empty content).
-     */
-    public function testEmptyContentEntryShortCircuitsChainAsContractDictates(): void
+    public function testEmptyTranslationFallsThroughTheChain(): void
     {
-        $french = $this->registry->get('fr-FR');
-        $french->add(new TranslationEntry(id: 'empty.passthrough', content: ''));
+        $this->registry->get('fr-FR')->add(new TranslationEntry(id: 'Not yet', content: ''));
+        $this->registry->get('fr-FR')->add(new TranslationEntry(id: 'Nowhere', content: ''));
+        $this->registry->get('en')->add(new TranslationEntry(id: 'Not yet', content: 'EN value'));
 
-        $english = $this->registry->get('en');
-        $english->add(new TranslationEntry(id: 'empty.passthrough', content: 'EN value'));
+        self::assertSame('EN value', $this->translator->trans('Not yet'));
+        self::assertSame('Nowhere', $this->translator->trans('Nowhere'), 'the msgid, as gettext does');
 
-        self::assertSame('', $this->translator->trans('empty.passthrough'));
+        $this->translator->setStrict(true);
+        $this->expectException(MissingTranslationException::class);
+        $this->translator->trans('Nowhere');
+    }
+
+    public function testEmptyPluralFallsThroughTheChain(): void
+    {
+        $empty = [PluralCategory::ONE->value => '', PluralCategory::OTHER->value => ''];
+        $this->registry->get('fr-FR')->add(new TranslationEntry(id: 'a day', pluralForms: $empty));
+        $this->registry->get('en')->add(new TranslationEntry(
+            id: 'a day',
+            pluralForms: [PluralCategory::ONE->value => 'one day', PluralCategory::OTHER->value => '{count} days'],
+        ));
+
+        self::assertSame('3 days', $this->translator->plural('a day', 'days', 3));
+        self::assertSame('0 days', $this->translator->plural('a day', 'days', 0), 'English rule, not the French one');
+    }
+
+    public function testFuzzyEntriesAreNotUsed(): void
+    {
+        $po = "#, fuzzy, c-format\nmsgid \"Delete\"\nmsgstr \"Enregistrer\"\n\nmsgid \"Save\"\nmsgstr \"Enregistrer\"\n";
+        $registry = new BagRegistry();
+        $registry->register('fr', (new PoParser())->parse(new StringSource($po), 'fr'));
+        $translator = new Translator($registry, new LocaleFallback('fr'));
+
+        self::assertSame('Delete', $translator->trans('Delete'));
+        self::assertSame('Enregistrer', $translator->trans('Save'));
+    }
+
+    public function testPluralOfALanguageWithoutRule(): void
+    {
+        $bag = new TranslationBag('oc');
+        $bag->add(new TranslationEntry(
+            id: 'a day',
+            pluralForms: [PluralCategory::ONE->value => 'un jorn', PluralCategory::OTHER->value => '{count} jorns'],
+        ));
+        $registry = new BagRegistry();
+        $registry->register('oc', $bag);
+        $translator = new Translator($registry, new LocaleFallback('oc'));
+
+        self::assertSame('un jorn', $translator->plural('a day', 'days', 1));
+        self::assertSame('2 jorns', $translator->plural('a day', 'days', 2));
+
+        $translator->setStrict(true);
+        $this->expectException(PluralResolutionException::class);
+        $translator->plural('a day', 'days', 2);
+    }
+
+    public function testHostilePluralHeaderDoesNotBreakThePage(): void
+    {
+        $expressions = [
+            '9223372036854775807+n',
+            '(-9223372036854775807-1)/-n',
+            '-(-9223372036854775807-n)',
+            'n*9223372036854775807*2',
+            implode('+', array_fill(0, 20000, 'n')),
+            str_repeat('(', 20000) . 'n' . str_repeat(')', 20000),
+        ];
+        foreach ($expressions as $expression) {
+            $po = 'msgid ""' . "\n" . 'msgstr "Plural-Forms: nplurals=2; plural=' . $expression . ';\\n"' . "\n\n"
+                . 'msgid "a"' . "\n" . 'msgid_plural "b"' . "\n" . 'msgstr[0] "un"' . "\n" . 'msgstr[1] "deux"' . "\n";
+            $registry = new BagRegistry();
+            $registry->register('en', (new PoParser())->parse(new StringSource($po), 'en'));
+            $translator = new Translator($registry, new LocaleFallback('en'));
+
+            self::assertSame('un', $translator->plural('a', 'b', 1), substr($expression, 0, 40));
+        }
     }
 
     public function testPluralLocaleOverride(): void

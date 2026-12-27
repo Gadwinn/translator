@@ -42,8 +42,9 @@ use Throwable;
  * Limitations match the parser: no plural-unit groups, no inline
  * placeholder fidelity, no context (`msgctxt`-equivalent). Two
  * entries sharing an id (different contexts or domains) cannot both
- * be written, nor can control characters that XML 1.0 forbids: both
- * throw a `SerializerException`.
+ * be written, nor can the characters that XML 1.0 forbids (control
+ * characters, U+FFFE, U+FFFF) or invalid UTF-8: all throw a
+ * `SerializerException`.
  */
 final class XliffSerializer implements SerializerInterface
 {
@@ -61,7 +62,7 @@ final class XliffSerializer implements SerializerInterface
     /**
      * @var non-empty-string Characters XML 1.0 forbids in a document.
      */
-    private const string FORBIDDEN_CHARACTERS = '/[\x00-\x08\x0B\x0C\x0E-\x1F]/';
+    private const string FORBIDDEN_CHARACTERS = '/[\x00-\x08\x0B\x0C\x0E-\x1F\x{FFFE}\x{FFFF}]/u';
 
     /**
      * @var non-empty-string An XML NMTOKEN (simplified to letters, digits, `.`, `-`, `_`, `:`).
@@ -256,9 +257,10 @@ final class XliffSerializer implements SerializerInterface
             $source = $entry->metadata()['source'] ?? '';
             $texts = [$id, $entry->content(), is_string($source) ? $source : '', ...$this->extractNotes($entry)];
             foreach ($texts as $text) {
-                if (preg_match(self::FORBIDDEN_CHARACTERS, $text) === 1) {
+                // False on invalid UTF-8
+                if (preg_match(self::FORBIDDEN_CHARACTERS, $text) !== 0) {
                     throw new SerializerException(sprintf(
-                        'XLIFF (XML 1.0) cannot hold the control characters of entry "%s".',
+                        'XLIFF (XML 1.0) cannot hold the control characters or the invalid UTF-8 of entry "%s".',
                         $id,
                     ));
                 }

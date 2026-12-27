@@ -156,7 +156,7 @@ final class OpenAiProviderTest extends TestCase
         $provider->translate(self::sampleRequest());
     }
 
-    public function testEmptyMessageContentYieldsEmptyTranslation(): void
+    public function testEmptyAnswerIsRejected(): void
     {
         $http = new StubHttpClient();
         $http->enqueueResponse(new HttpResponse(200, [], json_encode([
@@ -164,9 +164,8 @@ final class OpenAiProviderTest extends TestCase
         ]) ?: '{}'));
         $provider = new OpenAiProvider($http, 'sk');
 
-        $result = $provider->translate(self::sampleRequest());
-
-        self::assertSame('', $result->translatedText);
+        $this->expectException(AiProviderException::class);
+        $provider->translate(self::sampleRequest());
     }
 
     public function testInvalidPluralCategoryEntriesAreSilentlyDropped(): void
@@ -401,5 +400,50 @@ final class OpenAiProviderTest extends TestCase
     private static function successResponse(string $body): HttpResponse
     {
         return new HttpResponse(200, ['content-type' => 'application/json'], $body);
+    }
+
+    public function testMissingTranslationOrPluralIsRejected(): void
+    {
+        $plural = new TranslationRequest('One apple', 'en', 'fr', sourcePluralText: '{count} apples');
+        foreach ([[['plurals' => []], self::sampleRequest()], [['translatedText' => 'Une pomme'], $plural]] as $case) {
+            $http = new StubHttpClient();
+            $http->enqueueResponse(self::successResponse(self::openAiBody($case[0])));
+            try {
+                (new OpenAiProvider($http, 'k'))->translate($case[1]);
+                self::fail('An incomplete answer must be rejected.');
+            } catch (AiProviderException $e) {
+                self::assertStringContainsString('returned no', $e->getMessage());
+            }
+        }
+    }
+
+    public function testFormalityAndHtmlAreInTheInstructions(): void
+    {
+        $http = new StubHttpClient();
+        $http->enqueueResponse(self::successResponse(self::openAiBody(['translatedText' => 'ok'])));
+        $http->enqueueResponse(self::successResponse(self::openAiBody(['translatedText' => 'ok'])));
+        $provider = new OpenAiProvider($http, 'k');
+
+        $provider->translate(new TranslationRequest(
+            sourceText: '<b>Hi</b>',
+            sourceLocale: 'en',
+            targetLocale: 'fr',
+            metadata: ['formality' => 'tu', 'preserve_html' => true],
+        ));
+        $provider->translate(self::sampleRequest());
+
+        self::assertStringContainsString('Level of formality: \\"tu\\"', $http->sent[0]->body ?? '');
+        self::assertStringContainsString('keep every tag', $http->sent[0]->body ?? '');
+        self::assertStringNotContainsString('formality', $http->sent[1]->body ?? '');
+        self::assertStringNotContainsString('keep every tag', $http->sent[1]->body ?? '');
+    }
+
+    public function testBlankTextStaysBlank(): void
+    {
+        $http = new StubHttpClient();
+        $http->enqueueResponse(self::successResponse(self::openAiBody(['translatedText' => ' ', 'plurals' => []])));
+
+        $result = (new OpenAiProvider($http, 'k'))->translate(new TranslationRequest(' ', 'en', 'fr'));
+        self::assertSame(' ', $result->translatedText);
     }
 }

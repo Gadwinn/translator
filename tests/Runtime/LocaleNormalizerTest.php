@@ -67,4 +67,10 @@ final class LocaleNormalizerTest extends TestCase
     {
         self::assertNull(LocaleNormalizer::parent('fr'));
     }
+
+    public function testTrailingLineBreakIsRejected(): void
+    {
+        $this->expectException(InvalidLocaleException::class);
+        LocaleNormalizer::normalize("fr\n");
+    }
 }

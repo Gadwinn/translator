@@ -226,7 +226,7 @@ final class ClaudeProviderTest extends TestCase
         self::assertSame('Bonjour', $result->translatedText);
     }
 
-    public function testEmptyTextBlockYieldsEmptyTranslation(): void
+    public function testEmptyAnswerIsRejected(): void
     {
         $http = new StubHttpClient();
         $http->enqueueResponse(new HttpResponse(200, [], json_encode([
@@ -234,9 +234,8 @@ final class ClaudeProviderTest extends TestCase
         ]) ?: '{}'));
         $provider = new ClaudeProvider($http, 'sk');
 
-        $result = $provider->translate(self::sampleRequest());
-
-        self::assertSame('', $result->translatedText);
+        $this->expectException(AiProviderException::class);
+        $provider->translate(self::sampleRequest());
     }
 
     public function testTextBlockWithInvalidJsonRaisesProviderException(): void
@@ -457,5 +456,50 @@ final class ClaudeProviderTest extends TestCase
     private static function successResponse(string $body): HttpResponse
     {
         return new HttpResponse(200, ['content-type' => 'application/json'], $body);
+    }
+
+    public function testMissingTranslationOrPluralIsRejected(): void
+    {
+        $plural = new TranslationRequest('One apple', 'en', 'fr', sourcePluralText: '{count} apples');
+        foreach ([[['plurals' => []], self::sampleRequest()], [['translatedText' => 'Une pomme'], $plural]] as $case) {
+            $http = new StubHttpClient();
+            $http->enqueueResponse(self::successResponse(self::claudeBody($case[0])));
+            try {
+                (new ClaudeProvider($http, 'k'))->translate($case[1]);
+                self::fail('An incomplete answer must be rejected.');
+            } catch (AiProviderException $e) {
+                self::assertStringContainsString('returned no', $e->getMessage());
+            }
+        }
+    }
+
+    public function testFormalityAndHtmlAreInTheInstructions(): void
+    {
+        $http = new StubHttpClient();
+        $http->enqueueResponse(self::successResponse(self::claudeBody(['translatedText' => 'ok'])));
+        $http->enqueueResponse(self::successResponse(self::claudeBody(['translatedText' => 'ok'])));
+        $provider = new ClaudeProvider($http, 'k');
+
+        $provider->translate(new TranslationRequest(
+            sourceText: '<b>Hi</b>',
+            sourceLocale: 'en',
+            targetLocale: 'fr',
+            metadata: ['formality' => 'tu', 'preserve_html' => true],
+        ));
+        $provider->translate(self::sampleRequest());
+
+        self::assertStringContainsString('Level of formality: \\"tu\\"', $http->sent[0]->body ?? '');
+        self::assertStringContainsString('keep every tag', $http->sent[0]->body ?? '');
+        self::assertStringNotContainsString('formality', $http->sent[1]->body ?? '');
+        self::assertStringNotContainsString('keep every tag', $http->sent[1]->body ?? '');
+    }
+
+    public function testBlankTextStaysBlank(): void
+    {
+        $http = new StubHttpClient();
+        $http->enqueueResponse(self::successResponse(self::claudeBody(['translatedText' => ' ', 'plurals' => []])));
+
+        $result = (new ClaudeProvider($http, 'k'))->translate(new TranslationRequest(' ', 'en', 'fr'));
+        self::assertSame(' ', $result->translatedText);
     }
 }

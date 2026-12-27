@@ -83,7 +83,7 @@ final class LocaleNormalizer
             throw new InvalidLocaleException('Locale string must not be empty.');
         }
 
-        if (preg_match('/^[A-Za-z0-9_\-]+$/', $locale) !== 1) {
+        if (preg_match('/^[A-Za-z0-9_\-]+$/D', $locale) !== 1) {
             throw new InvalidLocaleException(sprintf(
                 'Locale "%s" contains invalid characters; only ASCII letters, digits, "-" and "_" are allowed.',
                 $locale,
@@ -171,7 +171,7 @@ final class LocaleNormalizer
      */
     private static function normalizeLanguage(string $subtag, string $original): string
     {
-        if (preg_match('/^[A-Za-z]{2,3}$/', $subtag) !== 1) {
+        if (preg_match('/^[A-Za-z]{2,3}$/D', $subtag) !== 1) {
             throw new InvalidLocaleException(sprintf(
                 'Locale "%s" has an invalid language subtag "%s"; expected 2 or 3 ASCII letters.',
                 $original,
@@ -185,7 +185,7 @@ final class LocaleNormalizer
     private static function looksLikeScript(string $subtag): bool
     {
         return strlen($subtag) === self::SCRIPT_SUBTAG_LENGTH
-            && preg_match('/^[A-Za-z]+$/', $subtag) === 1;
+            && preg_match('/^[A-Za-z]+$/D', $subtag) === 1;
     }
 
     private static function normalizeScript(string $subtag): string
@@ -197,11 +197,11 @@ final class LocaleNormalizer
     {
         $length = strlen($subtag);
         if ($length === self::REGION_LETTER_LENGTH) {
-            return preg_match('/^[A-Za-z]+$/', $subtag) === 1;
+            return preg_match('/^[A-Za-z]+$/D', $subtag) === 1;
         }
 
         if ($length === self::REGION_DIGIT_LENGTH) {
-            return preg_match('/^[0-9]+$/', $subtag) === 1;
+            return preg_match('/^[0-9]+$/D', $subtag) === 1;
         }
 
         return false;
@@ -209,7 +209,7 @@ final class LocaleNormalizer
 
     private static function normalizeRegion(string $subtag): string
     {
-        if (preg_match('/^[A-Za-z]+$/', $subtag) === 1) {
+        if (preg_match('/^[A-Za-z]+$/D', $subtag) === 1) {
             return strtoupper($subtag);
         }
 

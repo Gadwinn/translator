@@ -385,8 +385,8 @@ final class CldrPluralResolver implements PluralResolverInterface
 
     private function resolveForFamily(CldrPluralFamily $family, int $count): PluralCategory
     {
-        $n = abs($count);
-
+        // PHP_INT_MIN has no integer absolute value
+        $n = abs(max($count, -PHP_INT_MAX));
         return match ($family) {
             CldrPluralFamily::NoPlural       => PluralCategory::OTHER,
             CldrPluralFamily::OneIsOne       => $this->ruleOneIsOne($n),

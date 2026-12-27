@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace G\Translator\Io\Parser;
 
+use DOMCharacterData;
+use DOMComment;
 use DOMDocument;
 use DOMElement;
 use DOMException;
@@ -29,7 +31,8 @@ use G\Translator\Io\Source\SourceInterface;
  *   - `<file>` — one or more; the first one's `target-language` is
  *     informational only (the bag's locale comes from the
  *     `parse()` argument).
- *   - `<body>` containing `<trans-unit>` elements.
+ *   - `<body>` containing `<trans-unit>` elements, also inside
+ *     (nested) `<group>` elements.
  *   - `<trans-unit resname="..." id="...">` with `<source>` and
  *     `<target>` children. The entry id is `resname` (the resource
  *     name, as written by Symfony and most tools, whose `id` is often
@@ -40,20 +43,30 @@ use G\Translator\Io\Source\SourceInterface;
  *
  *   - `<xliff>` (root) — must declare `version="2.0"`.
  *   - `<file id="...">`.
- *   - `<unit name="..." id="...">` containing `<segment>` blocks.
- *     The entry id is `name` (the resource name), else `id`.
- *   - `<segment>` with `<source>` and `<target>` children.
+ *   - `<unit name="..." id="...">` containing `<segment>` blocks,
+ *     also inside (nested) `<group>` elements. The entry id is
+ *     `name` (the resource name), else `id`.
+ *   - `<segment>` and `<ignorable>` with `<source>` and `<target>`
+ *     children, joined in order. A unit with a segment left to
+ *     translate has an empty content.
  *   - `<notes>/<note>` captured as `metadata['notes']`.
  *
  * Limitations:
  *
- *   - Inline placeholders (`<g>`, `<x>`, `<bpt>`, `<ph>`, …) are
- *     preserved as raw inner text. Their serialized round-trip
- *     is intentionally simplified — full inline-tag fidelity is
- *     beyond Phase D's scope.
+ *   - Inline elements (`<g>`, `<x>`, `<bpt>`, `<ph>`, …) become
+ *     text: their inner text, else, for an empty one, the original
+ *     code it stands for (`equiv-text` in 1.2, `disp` or `equiv` in
+ *     2.0), else the element itself (`<x id="INTERPOLATION"/>`).
+ *     Written again, they are plain text.
+ *   - The same id in two `<file>` elements is accepted when both
+ *     hold the same translation; two different ones raise a
+ *     `DuplicateEntryException`.
  *   - Plural-unit groups (`xliff:plural` in 1.2 extensions, the
  *     `xml:lang` / `nplural` constructs in 2.0) are NOT
  *     interpreted; the parser collects unit-level data only.
+ *
+ * A document type (`<!DOCTYPE`) is refused: XLIFF needs none, and it
+ * is the way in for the XML entity attacks.
  *
  * The XLIFF version actually seen during parsing is preserved on
  * every entry under `metadata['xliff-version']`, and the source
@@ -78,14 +91,20 @@ final class XliffParser implements ParserInterface
      */
     public const string VERSION_2_0 = '2.0';
 
+    /**
+     * @var list<non-empty-string> Inline elements holding a text, of which only the text is kept.
+     */
+    private const array WRAPPERS = ['g', 'mrk', 'pc'];
     public function parse(
         SourceInterface $source,
         string $locale,
         string $domain = 'messages',
     ): TranslationBagInterface {
         $bag = new TranslationBag($locale);
-        $content = trim($source->read());
-        if ($content === '') {
+        // Only what may precede the XML declaration by mistake: a wider trim
+        // would cut the last byte of an UTF-16 file
+        $content = ltrim($source->read(), " \t\r\n");
+        if (trim($content) === '') {
             return $bag;
         }
 
@@ -127,8 +146,10 @@ final class XliffParser implements ParserInterface
         $previous = libxml_use_internal_errors(true);
         libxml_clear_errors();
 
+        $errors = [];
         try {
             $loaded = $doc->loadXML($content, LIBXML_NONET);
+            $errors = libxml_get_errors();
         } catch (DOMException $e) {
             throw new ParserException(sprintf(
                 'XLIFF source "%s": %s',
@@ -136,17 +157,25 @@ final class XliffParser implements ParserInterface
                 $e->getMessage(),
             ), 0, $e);
         } finally {
+            libxml_clear_errors();
             libxml_use_internal_errors($previous);
         }
 
         if ($loaded === false) {
-            $errors = libxml_get_errors();
-            libxml_clear_errors();
-            $message = $errors !== [] ? trim($errors[0]->message) : 'invalid XML';
+            $message = $errors !== []
+                ? sprintf('%s (line %d)', trim($errors[0]->message), $errors[0]->line)
+                : 'invalid XML';
             throw new ParserException(sprintf(
                 'XLIFF source "%s": %s',
                 $sourceIdentifier,
                 $message,
+            ));
+        }
+
+        if ($doc->doctype !== null) {
+            throw new ParserException(sprintf(
+                'XLIFF source "%s": a document type (<!DOCTYPE) is not allowed.',
+                $sourceIdentifier,
             ));
         }
 
@@ -166,10 +195,10 @@ final class XliffParser implements ParserInterface
         foreach ($this->childElements($root, 'file') as $file) {
             $sourceLanguage = $file->getAttribute('source-language');
             foreach ($this->childElements($file, 'body') as $body) {
-                foreach ($this->childElements($body, 'trans-unit') as $unit) {
+                foreach ($this->units($body, 'trans-unit') as $unit) {
                     $entry = $this->buildEntryFromUnit12($unit, $domain, $sourceIdentifier, $sourceLanguage);
                     if ($entry !== null) {
-                        $bag->add($entry);
+                        $this->addEntry($bag, $entry);
                     }
                 }
             }
@@ -188,8 +217,9 @@ final class XliffParser implements ParserInterface
     ): void {
         $sourceLanguage = $root->getAttribute('srcLang');
         foreach ($this->childElements($root, 'file') as $file) {
-            foreach ($this->childElements($file, 'unit') as $unit) {
-                $bag->add($this->buildEntryFromUnit20($unit, $domain, $sourceIdentifier, $sourceLanguage));
+            foreach ($this->units($file, 'unit') as $unit) {
+                $entry = $this->buildEntryFromUnit20($unit, $domain, $sourceIdentifier, $sourceLanguage);
+                $this->addEntry($bag, $entry);
             }
         }
     }
@@ -259,16 +289,7 @@ final class XliffParser implements ParserInterface
             ));
         }
 
-        $source = null;
-        $target = null;
-        foreach ($this->childElements($unit, 'segment') as $segment) {
-            $source ??= $this->firstChildText($segment, 'source');
-            $target ??= $this->firstChildText($segment, 'target');
-            if ($source !== null && $target !== null) {
-                break;
-            }
-        }
-
+        [$source, $target] = $this->joinSegments($unit);
         $notes = [];
         foreach ($this->childElements($unit, 'notes') as $notesNode) {
             $notes = array_merge($notes, $this->collectNotes($notesNode));
@@ -296,6 +317,69 @@ final class XliffParser implements ParserInterface
     }
 
     /**
+     * Texts of the segments of a 2.0 unit, joined. The target is null
+     * as long as one segment is not translated: half a sentence is not a
+     * translation.
+     *
+     * @return array{0: string|null, 1: string|null}
+     */
+    private function joinSegments(DOMElement $unit): array
+    {
+        $source = null;
+        $target = '';
+        foreach ($unit->childNodes as $node) {
+            if (!$node instanceof DOMElement || !in_array($node->localName, ['segment', 'ignorable'], true)) {
+                continue;
+            }
+
+            $text = $this->firstChildText($node, 'source');
+            if ($text !== null) {
+                $source .= $text;
+            }
+
+            // The text between two segments may be given once, in the source
+            $translated = $this->firstChildText($node, 'target')
+                ?? ($node->localName === 'ignorable' ? $text : null);
+            if ($translated === '' && trim((string) $text) !== '') {
+                $translated = null;
+            }
+            $target = $target === null || $translated === null ? null : $target . $translated;
+        }
+
+        return [$source, $target];
+    }
+
+    /**
+     * The same resource may be listed by several `<file>` elements.
+     */
+    private function addEntry(TranslationBag $bag, TranslationEntry $entry): void
+    {
+        $existing = $bag->find($entry->id(), $entry->domain());
+        if ($existing === null || $existing->content() !== $entry->content()) {
+            $bag->add($entry);
+        }
+    }
+
+    /**
+     * Units of a container, including those of its nested groups.
+     *
+     * @return iterable<DOMElement>
+     */
+    private function units(DOMElement $parent, string $localName): iterable
+    {
+        foreach ($parent->childNodes as $node) {
+            if (!$node instanceof DOMElement) {
+                continue;
+            }
+            if ($node->localName === $localName) {
+                yield $node;
+            } elseif ($node->localName === 'group') {
+                yield from $this->units($node, $localName);
+            }
+        }
+    }
+
+    /**
      * @return iterable<DOMElement>
      */
     private function childElements(DOMElement $parent, string $localName): iterable
@@ -310,10 +394,27 @@ final class XliffParser implements ParserInterface
     private function firstChildText(DOMElement $parent, string $localName): ?string
     {
         foreach ($this->childElements($parent, $localName) as $node) {
-            return $node->textContent;
+            return $this->textOf($node);
         }
 
         return null;
+    }
+
+    private function textOf(DOMElement $element): string
+    {
+        $text = '';
+        foreach ($element->childNodes as $node) {
+            if ($node instanceof DOMElement) {
+                $text .= $node->hasChildNodes() || in_array($node->localName, self::WRAPPERS, true)
+                    ? $this->textOf($node)
+                    : $this->preferAttribute($node, ['equiv-text', 'disp', 'equiv'])
+                        ?? (string) $element->ownerDocument?->saveXML($node);
+            } elseif ($node instanceof DOMCharacterData && !$node instanceof DOMComment) {
+                $text .= $node->data;
+            }
+        }
+
+        return $text;
     }
 
     /**

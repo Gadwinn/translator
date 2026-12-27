@@ -18,7 +18,9 @@ use G\Translator\Exception\Bag\InvalidEntryException;
  *
  * The composite key uses the recommended encoding from the interface:
  *   `{domain}::{contextOrSentinel}::{id}` with `__none__` as the
- *   sentinel for `null` contexts.
+ *   sentinel for `null` contexts. A `:` or `\` inside the domain
+ *   or the context is escaped with `\`, so that two different
+ *   entries never share a key.
  *
  * Invariants enforced at construction time:
  *   - `id` is non-empty.
@@ -235,8 +237,17 @@ final readonly class TranslationEntry implements TranslationEntryInterface
      */
     public static function buildKey(string $domain, ?string $context, string $id): string
     {
-        $contextSegment = $context ?? self::NO_CONTEXT_SENTINEL;
+        $contextSegment = match ($context) {
+            null                      => self::NO_CONTEXT_SENTINEL,
+            self::NO_CONTEXT_SENTINEL => '\\' . self::NO_CONTEXT_SENTINEL,
+            default                   => self::escapeKeySegment($context),
+        };
 
-        return $domain . self::KEY_SEPARATOR . $contextSegment . self::KEY_SEPARATOR . $id;
+        return self::escapeKeySegment($domain) . self::KEY_SEPARATOR . $contextSegment . self::KEY_SEPARATOR . $id;
+    }
+
+    private static function escapeKeySegment(string $segment): string
+    {
+        return strpbrk($segment, ':\\') === false ? $segment : addcslashes($segment, ':\\');
     }
 }
